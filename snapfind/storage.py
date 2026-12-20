@@ -39,6 +39,17 @@ def signature_headers(method, url, payload_hash, key_id, secret, region, now):
     return headers
 
 
+def key_hint(key_id, secret):
+    """Describe the shape of the two keys for the log, without revealing any part of them."""
+    notes = []
+    for name, value, length, prefix in (("STORAGE_KEY_ID", key_id, 25, "00"), ("STORAGE_SECRET", secret, 31, "K00")):
+        starts = "starts" if value.startswith(prefix) else "does NOT start"
+        clean = value.isascii() and value.replace("/", "").replace("+", "").isalnum()
+        notes.append(f"{name}: {len(value)} characters (Backblaze: {length}), {starts} with {prefix}"
+                     + ("" if clean else ", contains spaces or symbols"))
+    return "; ".join(notes)
+
+
 class Storage:
     def __init__(self, environ=os.environ):
         values = [environ.get("STORAGE_" + name, "").strip() for name in ("ENDPOINT", "BUCKET", "KEY_ID", "SECRET")]
@@ -75,6 +86,8 @@ class Storage:
                         # The provider's reply names the cause (wrong key ID, wrong secret, no access).
                         log.error("Storage %s %s failed: HTTP %s %s", method, name, error.code,
                                   error.read(500).decode("utf-8", "replace"))
+                        if error.code in (400, 401, 403) and self.region != "auto":
+                            log.error("Storage key check: %s", key_hint(self.key_id, self.secret))
                     raise
             except OSError:
                 if attempt == 2:
