@@ -39,6 +39,18 @@ def test_mpo_upload():
         print("MPO regression passed: camera .JPG indexed, original file kept, duplicate skipped", flush=True)
 
 
+def test_blink_model():
+    from PIL import Image as Picture
+    from liveness import MODEL, blink_states
+
+    if not MODEL.is_file():
+        return
+    frame = io.BytesIO()
+    Picture.new("RGB", (480, 600), "gray").save(frame, "JPEG")
+    assert list(blink_states([frame.getvalue()] * 3)) == ["missing"] * 3
+    print("Blink model regression passed", flush=True)
+
+
 def test_matching():
     import numpy as np
     from app import match_faces
@@ -90,3 +102,4 @@ def test_analytics():
 if __name__ == "__main__":
     test_mpo_upload()
     test_matching()
+    test_blink_model()

@@ -1,4 +1,5 @@
 import csv
+import ctypes
 import hashlib
 import io
 import os
@@ -179,6 +180,17 @@ def extract(stream):
         if original.format not in ("JPEG", "PNG", "WEBP"):
             raise ValueError("Unsupported camera frame")
         return index_image(original)
+
+
+def release_memory(label):
+    """Hand freed memory back to the system and log usage; the free server only has 512 MB (Linux only)."""
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+        status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
+        print(f"memory after {label}: now {int(status['VmRSS'].split()[0]) // 1024} MB, "
+              f"peak {int(status['VmHWM'].split()[0]) // 1024} MB", flush=True)
+    except (OSError, AttributeError, KeyError):
+        pass
 
 
 def index_image(original, album=False):
@@ -622,6 +634,7 @@ def upload(eid):
         path.unlink(missing_ok=True)
         (DATA / (pid + ".thumb")).unlink(missing_ok=True)
         raise
+    release_memory("upload")
     return jsonify(faces=len(vectors))
 
 
@@ -716,6 +729,7 @@ def search(eid):
         conn.executemany("INSERT INTO grants VALUES (?,?)", [(token, pid) for pid in found])
     session["verified_result"] = token
     record(eid, "scan", len(found))
+    release_memory("selfie search")
     return jsonify(token=token, photos=[dict(id=pid, name=names[pid], sure=sure) for pid, sure in found.items()])
 
 

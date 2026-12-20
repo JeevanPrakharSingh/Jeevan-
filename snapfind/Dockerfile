@@ -10,7 +10,7 @@ RUN python setup_models.py && useradd --system snapfind && mkdir /data && chown 
 RUN --mount=type=bind,source=test_mpo_upload.py,target=/app/test_mpo_upload.py \
     --mount=type=bind,source=test_storage.py,target=/app/test_storage.py \
     OPENBLAS_NUM_THREADS=1 python test_mpo_upload.py && OPENBLAS_NUM_THREADS=1 python test_storage.py
-ENV MALLOC_ARENA_MAX=2 SNAPFIND_DATA=/data PORT=8080 MPLCONFIGDIR=/tmp/matplotlib
+ENV MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072 SNAPFIND_DATA=/data PORT=8080 MPLCONFIGDIR=/tmp/matplotlib
 USER snapfind
 EXPOSE 8080
 CMD ["sh", "-c", "exec waitress-serve --listen=0.0.0.0:$PORT --threads=6 app:app"]

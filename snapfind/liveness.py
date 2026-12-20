@@ -1,5 +1,7 @@
 import io
+import sys
 import threading
+import types
 from pathlib import Path
 
 import numpy as np
@@ -13,8 +15,18 @@ _lock = threading.Lock()
 _detector = None
 
 
+def import_mediapipe():
+    """MediaPipe loads the matplotlib plotting library for drawing helpers this app never calls."""
+    if "matplotlib" not in sys.modules:
+        stub, pyplot = types.ModuleType("matplotlib"), types.ModuleType("matplotlib.pyplot")
+        stub.pyplot = pyplot
+        sys.modules.update({"matplotlib": stub, "matplotlib.pyplot": pyplot})
+    import mediapipe
+    return mediapipe
+
+
 def blink_states(frames):
-    import mediapipe as mp
+    mp = import_mediapipe()
 
     global _detector
     with _lock:
