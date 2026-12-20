@@ -70,10 +70,21 @@ def test_analytics():
     assert guest.get(f"/events/{event_id}").status_code == 200
     assert guest.get(f"/events/{event_id}").status_code == 200
     organizer.get(f"/events/{event_id}")  # the organizer's own visits are not counted
+    register = f"/events/{event_id}/guest"
+    assert guest.post(register, json={"name": "=Asha", "phone": "12345", "consent": True}).status_code == 400
+    assert guest.post(register, json={"name": "=Asha", "phone": "9876543210"}).status_code == 400
+    assert guest.post(register, json={"name": "=Asha", "phone": "+91 98765-43210", "consent": True}).status_code == 200
+    assert guest.get(f"/events/{event_id}").json["guest"] == "=Asha"
     report = organizer.get(f"/analytics?event={event_id}&days=7").json
-    assert report["totals"]["visits"] == 2 and report["totals"]["visitors"] == 1, report
+    assert [(g["name"], g["phone"]) for g in report["guests"]] == [("=Asha", "9876543210")], report["guests"]
+    assert report["totals"]["visits"] == 3 and report["totals"]["visitors"] == 1, report
     assert len(report["daily"]) == 7 and report["daily"][-1]["visitors"] == 1
-    assert "'=Stats" in organizer.get("/analytics.csv").get_data(as_text=True)
+    sheet = organizer.get("/analytics.csv").get_data(as_text=True)
+    assert "'=Stats" in sheet and "'=Asha" in sheet and "9876543210" in sheet
+    # A second person on the same device gets a separate record.
+    assert guest.post(register, json={"name": "Ravi", "phone": "9123456780", "consent": True}).status_code == 200
+    names = {g["name"] for g in organizer.get(f"/analytics?event={event_id}").json["guests"]}
+    assert names == {"=Asha", "Ravi"}, names
     assert guest.get("/analytics").status_code == 403
     print("Analytics regression passed", flush=True)
 

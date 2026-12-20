@@ -2,6 +2,7 @@ import csv
 import hashlib
 import io
 import os
+import re
 import secrets
 import signal
 import sqlite3
@@ -100,6 +101,8 @@ with db() as conn:
         CREATE TABLE IF NOT EXISTS attempts(bucket TEXT PRIMARY KEY,count INTEGER,expires INTEGER);
         CREATE TABLE IF NOT EXISTS activity(event TEXT,kind TEXT,visitor TEXT,photos INTEGER,mobile INTEGER,at INTEGER);
         CREATE INDEX IF NOT EXISTS activity_at ON activity(at);
+        CREATE TABLE IF NOT EXISTS guests(event TEXT,visitor TEXT,name TEXT,phone TEXT,at INTEGER,
+                                          PRIMARY KEY(event,visitor));
         CREATE INDEX IF NOT EXISTS photo_event ON photos(event);
         CREATE INDEX IF NOT EXISTS face_photo ON faces(photo);
         CREATE INDEX IF NOT EXISTS grant_token ON grants(token);
@@ -324,7 +327,7 @@ def delete_event(eid):
         ids = [row["id"] for row in conn.execute("SELECT id FROM photos WHERE event=?", (eid,))]
         conn.execute("DELETE FROM faces WHERE photo IN (SELECT id FROM photos WHERE event=?)", (eid,))
         conn.execute("DELETE FROM grants WHERE photo IN (SELECT id FROM photos WHERE event=?)", (eid,))
-        for table in ("photos", "uploads", "tickets", "challenges", "activity"):
+        for table in ("photos", "uploads", "tickets", "challenges", "activity", "guests"):
             conn.execute(f"DELETE FROM {table} WHERE event=?", (eid,))
         conn.execute("DELETE FROM events WHERE id=?", (eid,))
     backup_now()
@@ -378,12 +381,32 @@ TZ_OFFSET = 19800  # India Standard Time, used for daily totals
 KINDS = ("visit", "scan", "download", "zip")
 
 
+def visitor_id():
+    """A random per-browser ID; only its hash is stored."""
+    guest = session.setdefault("guest", secrets.token_urlsafe(24))
+    return hashlib.sha256(guest.encode()).hexdigest()[:12]
+
+
+def guest_details(eid):
+    with db() as conn:
+        return conn.execute("SELECT name,phone FROM guests WHERE event=? AND visitor=?",
+                            (eid, visitor_id())).fetchone()
+
+
+def clean_phone(value):
+    """Ten-digit Indian mobile numbers, or an international number written with its + code."""
+    digits = re.sub(r"[\s().-]", "", value)
+    local = re.fullmatch(r"(?:\+91|91|0)?([6-9]\d{9})", digits)
+    if local:
+        return local[1]
+    return digits if re.fullmatch(r"\+(?!91)\d{8,15}", digits) else None
+
+
 def record(eid, kind, photos=0):
-    """Anonymous usage counts for the organizer: no name, IP address or selfie is stored."""
+    """Usage counts for the organizer. Selfies and IP addresses are never stored."""
     if session.get("admin"):
         return
-    guest = session.setdefault("guest", secrets.token_urlsafe(24))
-    visitor = hashlib.sha256(guest.encode()).hexdigest()[:12]
+    visitor = visitor_id()
     mobile = any(word in request.user_agent.string for word in ("Mobi", "Android", "iPhone", "iPad"))
     with db() as conn:
         conn.execute("INSERT INTO activity VALUES (?,?,?,?,?,?)",
@@ -407,13 +430,32 @@ def summarise(rows):
 
 def activity_rows(eid, days):
     since = (int(time.time()) + TZ_OFFSET) // 86400 * 86400 - (days - 1) * 86400 - TZ_OFFSET
-    query = """SELECT a.*,e.name FROM activity a JOIN events e ON e.id=a.event WHERE a.at>=?"""
+    query = """SELECT a.*,e.name,g.name AS guest,g.phone FROM activity a JOIN events e ON e.id=a.event
+               LEFT JOIN guests g ON g.event=a.event AND g.visitor=a.visitor WHERE a.at>=?"""
     args = [since]
     if eid:
         query += " AND a.event=?"
         args.append(eid)
     with db() as conn:
         return conn.execute(query + " ORDER BY a.at DESC, a.rowid DESC", args).fetchall(), since
+
+
+def guest_list(rows):
+    """One entry per registered guest, newest first (rows arrive newest first)."""
+    guests = {}
+    for row in rows:
+        if not row["guest"]:
+            continue
+        item = guests.setdefault((row["event"], row["visitor"]), dict(
+            name=row["guest"], phone=row["phone"], event=row["name"], last=row["at"],
+            found=0, downloaded=0, actions=[]))
+        if row["kind"] == "scan":
+            item["found"] = max(item["found"], row["photos"])
+        elif row["kind"] in ("download", "zip"):
+            item["downloaded"] += row["photos"]
+        if len(item["actions"]) < 20:
+            item["actions"].append(dict(kind=row["kind"], photos=row["photos"], at=row["at"]))
+    return list(guests.values())[:500]
 
 
 def report_filters():
@@ -441,7 +483,8 @@ def analytics():
                for i, day in enumerate(daily)],
         events=sorted((dict(name=name, **summarise(items)) for (_, name), items in events.items()),
                       key=lambda item: -item["visitors"]),
-        recent=[dict(event=row["name"], kind=row["kind"], visitor=row["visitor"][:6], photos=row["photos"],
+        guests=guest_list(rows),
+        recent=[dict(event=row["name"], kind=row["kind"], visitor=row["visitor"][:6], guest=row["guest"], photos=row["photos"],
                      mobile=bool(row["mobile"]), at=row["at"]) for row in rows[:40]],
     )
 
@@ -453,13 +496,16 @@ def analytics_csv():
     rows, _ = activity_rows(eid, days)
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["Time (IST)", "Event", "Action", "Guest ID", "Photos", "Device"])
+    writer.writerow(["Time (IST)", "Event", "Action", "Name", "Mobile", "Guest ID", "Photos", "Device"])
+
+    def safe(value):  # keep spreadsheets from running typed text as a formula
+        value = value or ""
+        return "'" + value if value.startswith(("=", "+", "-", "@")) else value
+
     for row in rows:
-        name = row["name"]
-        if name.startswith(("=", "+", "-", "@")):
-            name = "'" + name  # keep spreadsheets from running an event name as a formula
-        writer.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(row["at"] + TZ_OFFSET)), name,
-                         row["kind"], row["visitor"], row["photos"], "Mobile" if row["mobile"] else "Computer"])
+        writer.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(row["at"] + TZ_OFFSET)), safe(row["name"]),
+                         row["kind"], safe(row["guest"]), safe(row["phone"]), row["visitor"], row["photos"],
+                         "Mobile" if row["mobile"] else "Computer"])
     data = io.BytesIO(output.getvalue().encode("utf-8-sig"))
     return send_file(data, mimetype="text/csv", as_attachment=True, download_name="CaptureView-activity.csv")
 
@@ -478,7 +524,36 @@ def event_details(eid):
 def event(eid):
     row = event_details(eid)
     record(eid, "visit")
-    return jsonify(name=row["name"], ready=row["total"] > 0)
+    details = guest_details(eid)
+    return jsonify(name=row["name"], ready=row["total"] > 0, guest=details["name"] if details else None)
+
+
+@app.post("/events/<eid>/guest")
+def register_guest(eid):
+    event_details(eid)
+    body = request.get_json(silent=True) or {}
+    name, phone = body.get("name"), body.get("phone")
+    name = " ".join(name.split()) if isinstance(name, str) else ""
+    phone = clean_phone(phone) if isinstance(phone, str) else None
+    if not 2 <= len(name) <= 60:
+        abort(400, "Enter your name.")
+    if not phone:
+        abort(400, "Enter a valid 10-digit mobile number.")
+    if body.get("consent") is not True:
+        abort(400, "Tick the consent box first.")
+    if limited("register:" + (request.remote_addr or ""), 300, 300):
+        abort(429, "Too many sign-ups from this network. Try again in a few minutes.")
+    previous = guest_details(eid)
+    if previous and previous["phone"] != phone:
+        # Someone else is using this phone or computer: keep their history separate.
+        session.pop("guest", None)
+        session.pop("verified_result", None)
+        record(eid, "visit")
+    if not session.get("admin"):
+        with db() as conn:
+            conn.execute("INSERT OR REPLACE INTO guests VALUES (?,?,?,?,?)",
+                         (eid, visitor_id(), name, phone, int(time.time())))
+    return jsonify(guest=name)
 
 
 @app.post("/events/<eid>/photos")
@@ -571,7 +646,10 @@ def challenge(eid):
     if not LIVENESS_MODEL.is_file():
         abort(503, "Liveness model is missing. Run python setup_models.py on the server.")
     session.pop("verified_result", None)
-    if not event_details(eid)["total"]:
+    total = event_details(eid)["total"]
+    if not session.get("admin") and not guest_details(eid):
+        abort(403, "Enter your name and mobile number first.")
+    if not total:
         abort(409, "The organizer hasn't uploaded photos yet.")
     # Guests at one venue often share a Wi-Fi address.
     if limited("camera:" + (request.remote_addr or ""), 300, 300):

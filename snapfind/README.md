@@ -59,7 +59,7 @@ Use the same organizer password and the same `SNAPFIND_DATA` path if you previou
 
 ## Organizer analytics
 
-The Overview screen counts visitors, selfie scans and downloads per day and per event, with CSV export. Guests are identified only by a random ID; no name, IP address or selfie is stored.
+The Overview screen counts visitors, selfie scans and downloads per day and per event, with CSV export. Before using the camera a guest enters their name and mobile number and agrees to share them with the organizer; the Guests table and CSV list what each one found and downloaded. Selfies and IP addresses are never stored. Deleting an event deletes its guest list.
 
 ## Permanent storage (free hosts)
 

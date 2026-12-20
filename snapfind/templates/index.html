@@ -6,8 +6,8 @@
 <meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#11284c">
 <title>CaptureView · Event photo gallery</title>
-<link rel="stylesheet" href="/static/app.css?v=7">
-<script src="/static/app.js?v=7" defer></script>
+<link rel="stylesheet" href="/static/app.css?v=8">
+<script src="/static/app.js?v=8" defer></script>
 </head>
 <body data-event="{{ event }}" data-admin="{{ 'yes' if admin else 'no' }}">
 <header>
@@ -37,7 +37,12 @@
         <p id="hint">Your selfie preview appears here</p>
       </div>
       <p id="status" class="status" role="status"></p>
-      <label class="consent"><input id="consent" type="checkbox"><span>I agree to use my live selfie to find my photos from this event.</span></label>
+      <div id="guestForm" class="guest-form">
+        <label>Your name<input id="guestName" autocomplete="name" maxlength="60" placeholder="Full name"></label>
+        <label>Mobile number<input id="guestPhone" type="tel" inputmode="tel" autocomplete="tel" maxlength="20" placeholder="10-digit mobile number"></label>
+      </div>
+      <p id="guestKnown" class="guest-known" hidden><span></span> <button type="button" id="notMe" class="secondary">Not you?</button></p>
+      <label class="consent"><input id="consent" type="checkbox"><span>I agree to use my live selfie to find my photos, and to share my name, mobile number and downloads with the event organizer.</span></label>
       <button type="button" id="openCamera" class="wide" disabled>Find my photos</button>
       <button type="button" id="cancelCamera" class="wide secondary" hidden>Cancel</button>
     </div>
@@ -98,6 +103,7 @@
           <details><summary>Show as table</summary><div class="table"><table><thead><tr><th>Date</th><th>Visitors</th><th>Found photos</th><th>Downloaded</th><th>Photos</th></tr></thead><tbody id="dailyRows"></tbody></table></div></details>
         </div>
         <div class="card stack"><h2>By event</h2><div class="table"><table><thead><tr><th>Event</th><th>Visitors</th><th>Found photos</th><th>Downloaded</th><th>Photos</th></tr></thead><tbody id="eventRows"></tbody></table></div></div>
+        <div class="card stack"><h2>Guests</h2><div class="table"><table><thead><tr><th>Name</th><th>Mobile</th><th>Event</th><th>Last seen</th><th>Photos found</th><th>Downloaded</th></tr></thead><tbody id="guestRows"></tbody></table></div></div>
         <div class="card stack"><h2>Recent activity</h2><div class="table"><table><thead><tr><th>Time</th><th>Event</th><th>Guest</th><th>Action</th><th>Device</th></tr></thead><tbody id="recentRows"></tbody></table></div></div>
       </div>
       <div id="eventsView" hidden>

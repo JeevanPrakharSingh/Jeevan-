@@ -37,12 +37,29 @@ async function loadGuest() {
     const info = await api(eventPath(eid));
     el("eventName").textContent = info.name;
     eventReady = info.ready;
+    showGuest(info.guest);
     if (!eventReady) el("status").textContent = "The organizer has not uploaded photos yet.";
   } catch (error) {
     el("eventName").textContent = error.message;
   }
   el("openCamera").disabled = !eventReady;
 }
+
+let guestName = null;
+function showGuest(name) {
+  guestName = name;
+  el("guestForm").hidden = !!name;
+  el("guestKnown").hidden = !name;
+  el("guestKnown").querySelector("span").textContent = name ? "Continuing as " + name + "." : "";
+}
+el("notMe").addEventListener("click", () => {
+  stopCamera();
+  showGuest(null);
+  el("guestName").value = el("guestPhone").value = "";
+  el("consent").checked = false;
+  el("results").hidden = true;
+  el("guestName").focus();
+});
 
 function stopCamera() {
   cameraRun++;
@@ -65,6 +82,19 @@ el("openCamera").addEventListener("click", async () => {
   if (!navigator.mediaDevices?.getUserMedia) {
     el("status").textContent = "Open this link over HTTPS in Safari or Chrome to use your camera.";
     return;
+  }
+  if (!guestName) {
+    el("openCamera").disabled = true;
+    try {
+      const saved = await api(eventPath(eid) + "/guest", json({name:el("guestName").value, phone:el("guestPhone").value, consent:true}));
+      showGuest(saved.guest);
+      el("status").textContent = "";
+    } catch (error) {
+      el("status").textContent = error.message;
+      return;
+    } finally {
+      el("openCamera").disabled = !eventReady;
+    }
   }
   const run = ++cameraRun;
   const modelReady = prepareBlinkModel();
@@ -346,19 +376,31 @@ async function loadReport() {
   drawChart();
   fill("eventRows", report.events.map((item) => [item.name, item.visitors, item.guests_scanned, item.guests_downloaded, item.photos_downloaded]), "No guest activity in this period.");
   const labels = {visit:"Opened the page", scan:"Found photos", download:"Downloaded a photo", zip:"Downloaded a ZIP"};
+  const when = (at) => new Date(at * 1000).toLocaleString("en-IN", {day:"2-digit", month:"short", hour:"2-digit", minute:"2-digit"});
+  const describe = (item) => labels[item.kind] + (item.photos ? " (" + item.photos + ")" : "");
+  fill("guestRows", report.guests.map((item) => {
+    const details = document.createElement("details");
+    const title = document.createElement("summary");
+    title.textContent = item.name;
+    details.append(title, ...item.actions.map((action) => {
+      const line = document.createElement("small");
+      line.textContent = when(action.at) + " · " + describe(action);
+      return line;
+    }));
+    return [details, item.phone, item.event, when(item.last), item.found, item.downloaded];
+  }), "No guest has signed in during this period.", 6);
   fill("recentRows", report.recent.map((item) => [
-    new Date(item.at * 1000).toLocaleString("en-IN", {day:"2-digit", month:"short", hour:"2-digit", minute:"2-digit"}),
-    item.event, "Guest " + item.visitor, labels[item.kind] + (item.photos ? " (" + item.photos + ")" : ""), item.mobile ? "Mobile" : "Computer"
+    when(item.at), item.event, item.guest || "Guest " + item.visitor, describe(item), item.mobile ? "Mobile" : "Computer"
   ]), "Nothing yet. Share a guest link to get started.");
 }
 
-function fill(id, rows, emptyText) {
+function fill(id, rows, emptyText, columns = 5) {
   el(id).replaceChildren(...(rows.length ? rows : [[emptyText]]).map((cells) => {
     const row = document.createElement("tr");
     cells.forEach((value) => {
       const cell = document.createElement("td");
-      cell.textContent = value;
-      if (!rows.length) cell.colSpan = 5;
+      cell.append(value instanceof Node ? value : String(value));
+      if (!rows.length) cell.colSpan = columns;
       row.append(cell);
     });
     return row;
