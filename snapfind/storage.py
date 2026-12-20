@@ -71,6 +71,10 @@ class Storage:
                 return urlopen(Request(url, data=data, headers=headers, method=method), timeout=60)
             except HTTPError as error:
                 if error.code < 500 or attempt == 2:
+                    if error.code != 404:
+                        # The provider's reply names the cause (wrong key ID, wrong secret, no access).
+                        log.error("Storage %s %s failed: HTTP %s %s", method, name, error.code,
+                                  error.read(500).decode("utf-8", "replace"))
                     raise
             except OSError:
                 if attempt == 2:
