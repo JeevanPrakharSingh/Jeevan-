@@ -6,8 +6,8 @@
 <meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#11284c">
 <title>CaptureView · Event photo gallery</title>
-<link rel="stylesheet" href="/static/app.css?v=8">
-<script src="/static/app.js?v=8" defer></script>
+<link rel="stylesheet" href="/static/app.css?v=9">
+<script src="/static/app.js?v=9" defer></script>
 </head>
 <body data-event="{{ event }}" data-admin="{{ 'yes' if admin else 'no' }}">
 <header>
@@ -141,7 +141,7 @@
                 <label class="button secondary">Choose folder<input id="folder" type="file" webkitdirectory multiple></label>
               </div>
             </div>
-            <label class="consent"><input id="optimise" type="checkbox" checked><span><b>Optimise large photos</b> (recommended). Resizes to 4096 px before uploading, so uploads are faster and more reliable. Turn off to keep original files.</span></label>
+            <p><small>Photos are stored exactly as you upload them, up to 50 MB each.</small></p>
             <p id="selection">No photos chosen yet.</p>
             <button type="button" id="upload" disabled>Upload and index photos</button>
             <progress id="progress" max="100" value="0" aria-label="Upload progress" hidden></progress>

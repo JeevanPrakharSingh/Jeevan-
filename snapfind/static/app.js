@@ -511,56 +511,20 @@ function choose(list) {
 ["folder", "files"].forEach((id) => el(id).addEventListener("change", (event) => choose(event.target.files)));
 
 const UPLOAD_LIMIT = 50 * 1024 * 1024;
-const MAX_EDGE = 4096;
 const RETRY_WAITS = [2, 5, 10, 20, 30, 30]; // seconds: long enough to outlast a free server restarting
 
-// Shrinking big photos on this device keeps uploads quick and the server within its memory.
-// Files the browser cannot decode (for example HEIC outside Safari) are sent unchanged.
-async function prepareUpload(file) {
-  if (!el("optimise").checked) return null;
-  let bitmap;
-  try {
-    bitmap = await createImageBitmap(file, {imageOrientation:"from-image"});
-  } catch {
-    return null;
-  }
-  try {
-    const scale = Math.min(1, MAX_EDGE / Math.max(bitmap.width, bitmap.height));
-    if (scale === 1 && file.size <= 4 * 1024 * 1024) return null;
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.round(bitmap.width * scale);
-    canvas.height = Math.round(bitmap.height * scale);
-    const context = canvas.getContext("2d");
-    context.fillStyle = "#fff";
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.imageSmoothingQuality = "high";
-    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.9));
-    canvas.width = canvas.height = 0;
-    return blob;
-  } finally {
-    bitmap.close();
-  }
-}
-
 async function uploadPhoto(destination, file, onRetry) {
-  let photo = await prepareUpload(file);
-  let name = file.name;
-  if (photo) {
-    name = name.replace(/\.[^.]*$/, "") + ".jpg";
-  } else {
-    if (file.size > UPLOAD_LIMIT) throw new Error("Larger than 50 MB and this browser cannot shrink it. Export it as JPG.");
-    let bytes;
-    try {
-      bytes = await file.arrayBuffer();
-    } catch {
-      throw new Error("This browser could not read the selected photo. Save a local copy and select it again.");
-    }
-    // Detach the request body from the mobile photo picker's file handle.
-    photo = new Blob([bytes], {type:file.type || "application/octet-stream"});
+  if (file.size > UPLOAD_LIMIT) throw new Error("Larger than 50 MB. Export it at a smaller size and try again.");
+  let bytes;
+  try {
+    bytes = await file.arrayBuffer();
+  } catch {
+    throw new Error("This browser could not read the selected photo. Save a local copy and select it again.");
   }
+  // Detach the request body from the mobile photo picker's file handle.
+  const photo = new Blob([bytes], {type:file.type || "application/octet-stream"});
   const body = new FormData();
-  body.append("photo", photo, name);
+  body.append("photo", photo, file.name);
   for (let attempt = 0; ; attempt++) {
     try {
       return await api(eventPath(destination) + "/photos", {method:"POST", body});

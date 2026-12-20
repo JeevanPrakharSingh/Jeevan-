@@ -569,7 +569,7 @@ def upload(eid):
     for chunk in iter(lambda: photo.stream.read(1024 * 1024), b""):
         size += len(chunk)
         if size > LIMIT:
-            abort(413, "Each photo must be 50 MiB or smaller. Keep “Optimise large photos” on.")
+            abort(413, "Each photo must be 50 MiB or smaller.")
         digest.update(chunk)
     fingerprint = digest.hexdigest()
     photo.stream.seek(0)
@@ -589,25 +589,10 @@ def upload(eid):
             suffix = Path(name).suffix.lower()
             if suffix not in extensions:
                 name = (Path(name).stem or "photo") + extensions[0]
-            is_mpo = original.format == "MPO"
-            if is_mpo:
-                original.seek(0)
-                width, height = original.size
-                divisor = next((n for n in (1, 2, 4, 8) if max(width, height) <= 2048 * n), 8)
-                if divisor > 1:
-                    original.draft("RGB", (max(1, width // divisor), max(1, height // divisor)))
-                original.thumbnail((2048, 2048))
-                ImageOps.exif_transpose(original, in_place=True)
-                # Only distribute the primary image. Other MPO frames are not face-indexed.
-                original.save(path, "JPEG", quality=95)
-            else:
-                vectors = index_image(original, album=True)
-        if is_mpo:
-            with Image.open(path) as primary:
-                vectors = index_image(primary, album=True)
-        else:
-            photo.stream.seek(0)
-            photo.save(path)
+            # The uploaded bytes are stored untouched; only the in-memory copy is shrunk to find faces.
+            vectors = index_image(original, album=True)
+        photo.stream.seek(0)
+        photo.save(path)
         thumbnail = make_thumbnail(path)
         try:
             store.put(pid, path)

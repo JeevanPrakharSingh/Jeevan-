@@ -33,12 +33,10 @@ def test_mpo_upload():
             photo = connection.execute("SELECT id,name FROM photos").fetchone()
             assert photo["name"] == "DSC_5558.JPG"
         with Image.open(DATA / photo["id"]) as saved:
-            assert saved.format == "JPEG" and getattr(saved, "n_frames", 1) == 1
-            assert saved.size == (1500, 1000)
-            red, _, blue = saved.getpixel((160, 110))
-            assert red > 240 and blue < 15
+            assert saved.size == (6000, 4000)
+        assert (DATA / photo["id"]).read_bytes() == raw, "the stored photo must be the uploaded file, unchanged"
         test_analytics()
-        print("MPO regression passed: camera .JPG indexed, primary JPEG stored, duplicate skipped", flush=True)
+        print("MPO regression passed: camera .JPG indexed, original file kept, duplicate skipped", flush=True)
 
 
 def test_matching():
