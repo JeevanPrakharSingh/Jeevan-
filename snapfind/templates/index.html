@@ -6,8 +6,8 @@
 <meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#11284c">
 <title>CaptureView · Event photo gallery</title>
-<link rel="stylesheet" href="/static/app.css?v=10">
-<script src="/static/app.js?v=10" defer></script>
+<link rel="stylesheet" href="/static/app.css?v=11">
+<script src="/static/app.js?v=11" defer></script>
 </head>
 <body data-event="{{ event }}" data-admin="{{ 'yes' if admin else 'no' }}">
 <header>
@@ -57,6 +57,11 @@
         </div>
       </div>
       <div id="gallery" class="gallery"></div>
+      <div id="maybeBlock" hidden>
+        <h3>Possibly you — please check</h3>
+        <p>Lower-confidence matches such as side angles or small faces. Tick the ones that are you.</p>
+        <div id="maybe" class="gallery"></div>
+      </div>
     </form>
   </section>
 </section>

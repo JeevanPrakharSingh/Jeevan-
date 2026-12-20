@@ -51,11 +51,11 @@ def test_matching():
     selfie = unit(1)
     anchor = unit(0.6, 0.8)          # clear match
     side = unit(0.3, 0.9, 0.3)       # weak against the selfie, close to the clear match
-    border = unit(0.35, 0, 0.94)     # too weak to show
+    border = unit(0.35, 0, 0.94)     # only a possible match
     stranger = unit(0.1, 0, 0, 1)
     found = match_faces([selfie], [("a", anchor), ("b", side), ("c", border), ("d", stranger), ("a", stranger)])
-    assert found == ["a", "b"], found
-    assert match_faces([selfie], []) == []
+    assert found == {"a": True, "b": True, "c": False}, found
+    assert match_faces([selfie], []) == {}
     print("Matching regression passed", flush=True)
 
 
