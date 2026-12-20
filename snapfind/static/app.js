@@ -231,7 +231,6 @@ async function findByBlink(run, model) {
 
 function renderResults(result) {
   el("gallery").replaceChildren();
-  el("maybe").replaceChildren();
   el("zip").action = "/result/" + result.token + "/zip";
   result.photos.forEach((photo) => {
     const path = "/result/" + result.token + "/" + photo.id;
@@ -248,19 +247,17 @@ function renderResults(result) {
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
     checkbox.name = "ids";
-    checkbox.checked = photo.sure;
+    checkbox.checked = true;
     checkbox.value = photo.id;
     checkbox.setAttribute("aria-label", "Select " + photo.name);
     const link = document.createElement("a");
     link.href = path + "?download=1";
     link.textContent = "Download";
     tile.append(image, checkbox, link);
-    el(photo.sure ? "gallery" : "maybe").append(tile);
+    el("gallery").append(tile);
   });
-  const sure = result.photos.filter((photo) => photo.sure).length;
   const total = result.photos.length;
-  el("count").textContent = sure ? sure + (sure === 1 ? " photo of you" : " photos of you") : total ? "No certain matches" : "No matches found";
-  el("maybeBlock").hidden = sure === total;
+  el("count").textContent = total ? total + (total === 1 ? " photo of you" : " photos of you") : "No matches found";
   el("selectAll").hidden = el("download").hidden = !total;
   el("results").hidden = false;
   updateSelected();

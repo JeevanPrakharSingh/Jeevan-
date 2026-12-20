@@ -61,7 +61,6 @@ if os.environ.get("SNAPFIND_HTTPS") == "1":
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 # SFace cosine similarity. OpenCV's published same-person threshold is 0.363.
 MATCH_SCORE = 0.40
-MAYBE_SCORE = 0.33
 ANCHOR_SCORE = 0.52
 ANCHOR_LINK = 0.55
 # Formats other than JPEG must be decoded at full size; larger ones can exhaust a 512 MB server.
@@ -250,24 +249,22 @@ def detect_faces(detector, pixels, album):
 
 
 def match_faces(selfies, faces):
-    """Return {photo: sure} for (photo, vector) pairs resembling any selfie vector.
+    """Return the photos, in order, whose (photo, vector) pairs confidently match a selfie vector.
 
     Clear matches also act as extra references, which recovers side angles, glasses
     and different lighting that a single front-camera selfie cannot.
     """
     if not faces:
-        return {}
+        return []
     photos = [photo for photo, _ in faces]
     matrix = np.stack([vector for _, vector in faces])
     scores = (matrix @ np.stack(selfies).T).max(axis=1)
     anchors = [i for i in np.argsort(-scores)[:12] if scores[i] >= ANCHOR_SCORE]
     linked = (matrix @ matrix[anchors].T).max(axis=1) if anchors else np.zeros(len(faces))
-    found = {}
-    for photo, score, link in zip(photos, scores, linked):
-        sure = bool(score >= MATCH_SCORE or (link >= ANCHOR_LINK and score >= 0.28))
-        if sure or score >= MAYBE_SCORE:
-            found[photo] = found.get(photo, False) or sure
-    return found
+    # Only confident matches are returned: a guest must never be offered someone else's photo as "maybe".
+    return list(dict.fromkeys(
+        photo for photo, score, link in zip(photos, scores, linked)
+        if score >= MATCH_SCORE or (link >= ANCHOR_LINK and score >= 0.28)))
 
 
 def make_thumbnail(path):
@@ -716,7 +713,7 @@ def search(eid):
         conn.executemany("INSERT INTO grants VALUES (?,?)", [(token, pid) for pid in found])
     session["verified_result"] = token
     record(eid, "scan", len(found))
-    return jsonify(token=token, photos=[dict(id=pid, name=names[pid], sure=sure) for pid, sure in found.items()])
+    return jsonify(token=token, photos=[dict(id=pid, name=names[pid]) for pid in found])
 
 
 def result_rows(token, pid=None):
