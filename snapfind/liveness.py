@@ -6,9 +6,8 @@ import numpy as np
 from PIL import Image
 
 MODEL = Path(__file__).resolve().parent / "models" / "face_landmarker.task"
-FRAME_COUNT = 20
-FRAME_INTERVAL_MS = 55
-MAX_FRAME_BYTES = 60_000
+FRAME_COUNT = 3  # eyes open, closed, open again (picked on the guest's device)
+MAX_FRAME_BYTES = 200_000
 LIVENESS_ERROR = "Live selfie could not be verified. Do not show a photo or another phone to the camera. Look directly at the camera and blink when prompted."
 _lock = threading.Lock()
 _detector = None
@@ -27,7 +26,7 @@ def blink_states(frames):
             _detector = mp.tasks.vision.FaceLandmarker.create_from_options(options)
         for frame in frames:
             with Image.open(io.BytesIO(frame)) as image:
-                if image.format != "JPEG" or max(image.size) > 400:
+                if image.format != "JPEG" or max(image.size) > 640:
                     raise ValueError("Invalid camera frame")
                 pixels = np.asarray(image.convert("RGB"))
             result = _detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=pixels))
@@ -36,9 +35,9 @@ def blink_states(frames):
                 continue
             scores = {item.category_name: item.score for item in result.face_blendshapes[0]}
             eyes = scores["eyeBlinkLeft"], scores["eyeBlinkRight"]
-            if min(eyes) >= 0.50:
+            if min(eyes) >= 0.40:
                 yield "closed"
-            elif max(eyes) <= 0.37:
+            elif max(eyes) <= 0.38:
                 yield "open"
             else:
                 yield "transition"

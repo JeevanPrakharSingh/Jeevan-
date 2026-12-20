@@ -13,13 +13,15 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import segno
 from flask import Flask, abort, jsonify, render_template, request, send_file, session
 from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
 from werkzeug.exceptions import HTTPException
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.utils import secure_filename
 
-from liveness import (FRAME_COUNT, FRAME_INTERVAL_MS, LIVENESS_ERROR, MAX_FRAME_BYTES,
+from liveness import (FRAME_COUNT, LIVENESS_ERROR, MAX_FRAME_BYTES,
                       MODEL as LIVENESS_MODEL, blink_states, confirmed_blink)
 
 BASE = Path(__file__).resolve().parent
@@ -45,6 +47,17 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 app.config.update(MAX_CONTENT_LENGTH=LIMIT + 1024 * 1024, SESSION_COOKIE_SAMESITE="Lax",
                   SESSION_COOKIE_SECURE=os.environ.get("SNAPFIND_HTTPS") == "1")
+# Behind a hosting proxy every visitor otherwise shares one IP, and therefore one rate limit.
+if os.environ.get("SNAPFIND_HTTPS") == "1":
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+# SFace cosine similarity. OpenCV's published same-person threshold is 0.363.
+MATCH_SCORE = 0.40
+MAYBE_SCORE = 0.33
+ANCHOR_SCORE = 0.52
+ANCHOR_LINK = 0.55
+ALBUM_SIZE = 2000
+DETECT_SIZE = 800
+THUMB_SIZE = 840
 engine = None
 engine_lock = threading.Lock()
 upload_lock = threading.Lock()
@@ -97,8 +110,9 @@ def http_error(error):
 
 @app.after_request
 def private_response(response):
+    public = request.path.startswith(("/static/", "/models/")) and response.status_code in (200, 206, 304)
     response.headers.update({
-        "Cache-Control": "private, no-store",
+        "Cache-Control": "public, max-age=86400" if public else "private, no-store",
         "Referrer-Policy": "no-referrer",
         "Permissions-Policy": "camera=(self), microphone=()",
         "X-Content-Type-Options": "nosniff",
@@ -116,7 +130,7 @@ def extract(stream):
 
 def index_image(original, album=False):
     global engine
-    limit = 1600 if album else 1024
+    limit = ALBUM_SIZE if album else 1024
     scale = min(1.0, limit / max(original.size))
     original.draft("RGB", tuple(max(1, round(dimension * scale)) for dimension in original.size))
     original.thumbnail((limit, limit))
@@ -124,33 +138,26 @@ def index_image(original, album=False):
     pixels = cv2.cvtColor(np.asarray(original.convert("RGB")), cv2.COLOR_RGB2BGR)
     with engine_lock:
         if engine is None:
-            detector = cv2.FaceDetectorYN.create(str(MODELS[0]), "", (DETECTOR_SIZE, DETECTOR_SIZE), 0.84, 0.3, 5000)
+            detector = cv2.FaceDetectorYN.create(str(MODELS[0]), "", (320, 320), 0.7, 0.3, 5000)
             recognizer = cv2.FaceRecognizerSF.create(str(MODELS[1]), "")
             engine = detector, recognizer
         detector, recognizer = engine
-        faces = detect_faces(detector, pixels, album)
         result = []
-        if faces is not None:
-            for face in faces:
-                if min(face[2:4]) < 20:
-                    continue
-                vector = recognizer.feature(recognizer.alignCrop(pixels, face)).flatten().astype("float32")
-                vector /= max(float(np.linalg.norm(vector)), 1e-8)
-                # Nose position relative to the two eyes serves as a coarse head-turn signal.
-                eyes = sorted((float(face[4]), float(face[6])))
-                pose = (float(face[8]) - sum(eyes) / 2) / max(eyes[1] - eyes[0], 1)
-                result.append((vector, pose))
+        for face in detect_faces(detector, pixels, album):
+            if min(face[2:4]) < 20:
+                continue
+            vector = recognizer.feature(recognizer.alignCrop(pixels, face)).flatten().astype("float32")
+            vector /= max(float(np.linalg.norm(vector)), 1e-8)
+            result.append((vector, float(face[2] * face[3])))
         return result
 
 
-DETECTOR_SIZE = 800
-
-
-def detect_window(detector, window, buffer):
+def detect_window(detector, window):
     height, width = window.shape[:2]
-    buffer.fill(0)
-    buffer[:height, :width] = window
-    _, detected = detector.detect(buffer)
+    # YuNet expects dimensions divisible by 32.
+    padded = cv2.copyMakeBorder(window, 0, -height % 32, 0, -width % 32, cv2.BORDER_CONSTANT)
+    detector.setInputSize((padded.shape[1], padded.shape[0]))
+    _, detected = detector.detect(padded)
     if detected is None:
         return []
     return [face for face in detected
@@ -158,24 +165,25 @@ def detect_window(detector, window, buffer):
 
 
 def detect_faces(detector, pixels, album):
+    """Detect on a downscaled overview (large faces) plus overlapping full-resolution tiles (small faces)."""
     height, width = pixels.shape[:2]
-    scale = min(1.0, DETECTOR_SIZE / max(width, height))
+    scale = min(1.0, DETECT_SIZE / max(width, height))
     overview = cv2.resize(pixels, None, fx=scale, fy=scale) if scale < 1 else pixels
-    buffer = np.empty((DETECTOR_SIZE, DETECTOR_SIZE, 3), dtype=np.uint8)
-    faces = detect_window(detector, overview, buffer)
+    faces = detect_window(detector, overview)
     for face in faces:
         face[:14] /= scale
     if not album or scale == 1:
         return faces
 
-    crop_width, crop_height = min(width, DETECTOR_SIZE), min(height, DETECTOR_SIZE)
-    # Center windows overlap both edge windows so seam faces are not clipped.
-    ys = sorted({0, (height - crop_height) // 2, height - crop_height})
-    xs = sorted({0, (width - crop_width) // 2, width - crop_width})
-    for y in ys:
-        for x in xs:
-            crop = pixels[y:y + crop_height, x:x + crop_width]
-            for face in detect_window(detector, crop, buffer):
+    def starts(length):
+        if length <= DETECT_SIZE:
+            return [0]
+        count = -(-(length - DETECT_SIZE) // (DETECT_SIZE - 200)) + 1
+        return [round(i * (length - DETECT_SIZE) / (count - 1)) for i in range(count)]
+
+    for y in starts(height):
+        for x in starts(width):
+            for face in detect_window(detector, pixels[y:y + DETECT_SIZE, x:x + DETECT_SIZE]):
                 face[0] += x
                 face[1] += y
                 face[4:14:2] += x
@@ -186,6 +194,37 @@ def detect_faces(detector, pixels, album):
     keep = cv2.dnn.NMSBoxes([list(map(float, face[:4])) for face in faces],
                             [float(face[-1]) for face in faces], 0.0, 0.35)
     return [faces[index] for index in np.asarray(keep).flatten()]
+
+
+def match_faces(selfies, faces):
+    """Return {photo: sure} for (photo, vector) pairs resembling any selfie vector.
+
+    Clear matches also act as extra references, which recovers side angles, glasses
+    and different lighting that a single front-camera selfie cannot.
+    """
+    if not faces:
+        return {}
+    photos = [photo for photo, _ in faces]
+    matrix = np.stack([vector for _, vector in faces])
+    scores = (matrix @ np.stack(selfies).T).max(axis=1)
+    anchors = [i for i in np.argsort(-scores)[:12] if scores[i] >= ANCHOR_SCORE]
+    linked = (matrix @ matrix[anchors].T).max(axis=1) if anchors else np.zeros(len(faces))
+    found = {}
+    for photo, score, link in zip(photos, scores, linked):
+        sure = bool(score >= MATCH_SCORE or (link >= ANCHOR_LINK and score >= 0.28))
+        if sure or score >= MAYBE_SCORE:
+            found[photo] = found.get(photo, False) or sure
+    return found
+
+
+def make_thumbnail(path):
+    output = path.with_name(path.name + ".thumb")
+    with Image.open(path) as image:
+        image.draft("RGB", (THUMB_SIZE, THUMB_SIZE))
+        image.thumbnail((THUMB_SIZE, THUMB_SIZE))
+        ImageOps.exif_transpose(image, in_place=True)
+        image.convert("RGB").save(output, "JPEG", quality=82)
+    return output
 
 
 def ready():
@@ -219,6 +258,47 @@ def login():
         abort(403, "Incorrect organizer password.")
     session["admin"] = True
     return jsonify(ok=True)
+
+
+@app.post("/logout")
+def logout():
+    session.pop("admin", None)
+    return jsonify(ok=True)
+
+
+@app.delete("/events/<eid>")
+@admin
+def delete_event(eid):
+    event_details(eid)
+    with db() as conn:
+        ids = [row["id"] for row in conn.execute("SELECT id FROM photos WHERE event=?", (eid,))]
+        conn.execute("DELETE FROM faces WHERE photo IN (SELECT id FROM photos WHERE event=?)", (eid,))
+        conn.execute("DELETE FROM grants WHERE photo IN (SELECT id FROM photos WHERE event=?)", (eid,))
+        for table in ("photos", "uploads", "tickets", "challenges"):
+            conn.execute(f"DELETE FROM {table} WHERE event=?", (eid,))
+        conn.execute("DELETE FROM events WHERE id=?", (eid,))
+    for pid in ids:
+        (DATA / pid).unlink(missing_ok=True)
+        (DATA / (pid + ".thumb")).unlink(missing_ok=True)
+    return jsonify(ok=True)
+
+
+@app.get("/events/<eid>/qr.svg")
+@admin
+def qr(eid):
+    event_details(eid)
+    output = io.BytesIO()
+    segno.make(request.url_root + "?event=" + eid, error="m").save(output, kind="svg", scale=8, border=3)
+    output.seek(0)
+    return send_file(output, mimetype="image/svg+xml", as_attachment=request.args.get("download") == "1",
+                     download_name="guest-qr.svg")
+
+
+@app.get("/models/face_landmarker.task")
+def landmarker_model():
+    if not LIVENESS_MODEL.is_file():
+        abort(503, "Liveness model is missing. Run python setup_models.py on the server.")
+    return send_file(LIVENESS_MODEL, mimetype="application/octet-stream")
 
 
 @app.get("/events")
@@ -309,23 +389,28 @@ def upload(eid):
         else:
             photo.stream.seek(0)
             photo.save(path)
+        make_thumbnail(path)
         with db() as conn:
             inserted = conn.execute("INSERT OR IGNORE INTO uploads VALUES (?,?,?)", (eid, fingerprint, pid))
             if not inserted.rowcount:
                 path.unlink()
+                (DATA / (pid + ".thumb")).unlink(missing_ok=True)
                 return jsonify(duplicate=True)
             conn.execute("INSERT INTO photos VALUES (?,?,?)", (pid, eid, name))
             conn.executemany("INSERT INTO faces VALUES (?,?)", [(pid, v.tobytes()) for v, _ in vectors])
     except (OSError, ValueError, Image.DecompressionBombError):
         path.unlink(missing_ok=True)
+        (DATA / (pid + ".thumb")).unlink(missing_ok=True)
         app.logger.exception("Photo could not be read or saved")
         abort(422, "This image could not be opened or saved. Try exporting it as a new JPG.")
     except cv2.error:
         path.unlink(missing_ok=True)
+        (DATA / (pid + ".thumb")).unlink(missing_ok=True)
         app.logger.exception("Face indexing failed")
         abort(503, "The face indexer could not process this photo. Try again shortly.")
     except Exception:
         path.unlink(missing_ok=True)
+        (DATA / (pid + ".thumb")).unlink(missing_ok=True)
         raise
     return jsonify(faces=len(vectors))
 
@@ -338,7 +423,8 @@ def challenge(eid):
     session.pop("verified_result", None)
     if not event_details(eid)["total"]:
         abort(409, "The organizer hasn't uploaded photos yet.")
-    if limited("camera:" + (request.remote_addr or ""), 30, 300):
+    # Guests at one venue often share a Wi-Fi address.
+    if limited("camera:" + (request.remote_addr or ""), 300, 300):
         abort(429, "Too many camera attempts. Try again in a few minutes.")
     with db() as conn:
         indexed = conn.execute(
@@ -353,7 +439,7 @@ def challenge(eid):
     with db() as conn:
         conn.execute("DELETE FROM challenges WHERE expires<=? OR guest=?", (now, guest))
         conn.execute("INSERT INTO challenges VALUES (?,?,?,?,?)", (ticket, eid, guest, 0, now + 120))
-    return jsonify(challenge=ticket, frames=FRAME_COUNT, interval=FRAME_INTERVAL_MS)
+    return jsonify(challenge=ticket)
 
 
 @app.post("/events/<eid>/search")
@@ -375,7 +461,7 @@ def search(eid):
     if limited("blink:" + ticket, 20, 120):
         abort(429, "No blink was verified. Restart the camera and try again.")
     burst = request.files.getlist("blink")
-    if len(burst) not in (3, FRAME_COUNT) or not LIVENESS_MODEL.is_file():
+    if len(burst) != FRAME_COUNT or not LIVENESS_MODEL.is_file():
         abort(422, LIVENESS_ERROR)
     frames = [item.stream.read(MAX_FRAME_BYTES + 1) for item in burst]
     if any(not frame or len(frame) > MAX_FRAME_BYTES for frame in frames):
@@ -385,7 +471,9 @@ def search(eid):
         if indices is None:
             return jsonify(waiting=True)
         samples = [extract(io.BytesIO(frames[index])) for index in indices]
-        if any(len(sample) != 1 for sample in samples):
+        # Ignore people in the background: only one face may be prominent.
+        samples = [sorted(sample, key=lambda face: -face[1]) for sample in samples]
+        if any(not sample or (len(sample) > 1 and sample[1][1] > 0.35 * sample[0][1]) for sample in samples):
             return jsonify(waiting=True)
         before, closed, after = [sample[0][0] for sample in samples]
         if min(np.dot(before, closed), np.dot(closed, after)) < 0.45 or np.dot(before, after) < 0.58:
@@ -402,25 +490,19 @@ def search(eid):
     if not used:
         abort(400, "Camera session expired. Start the camera again.")
     token = secrets.token_urlsafe(32)
-    found = {}
-    # Normalize the average so camera-frame noise does not dominate the comparison.
-    combined = before + after
-    combined /= max(float(np.linalg.norm(combined)), 1e-8)
     with db() as conn:
         rows = conn.execute("""SELECT p.id,p.name,f.embedding FROM photos p
-                               JOIN faces f ON p.id=f.photo WHERE p.event=?""", (eid,))
-        for row in rows:
-            vector = np.frombuffer(row["embedding"], dtype="float32")
-            scores = (np.dot(before, vector), np.dot(after, vector))
-            if ((max(scores) >= 0.62 and min(scores) >= 0.48) or min(scores) >= 0.56
-                    or (min(scores) >= 0.49 and np.dot(combined, vector) >= 0.57)):
-                found[row["id"]] = row["name"]
+                               JOIN faces f ON p.id=f.photo WHERE p.event=? ORDER BY p.rowid""", (eid,)).fetchall()
+    names = {row["id"]: row["name"] for row in rows}
+    found = match_faces([before, after], [(row["id"], np.frombuffer(row["embedding"], dtype="float32"))
+                                          for row in rows])
+    with db() as conn:
         conn.execute("DELETE FROM grants WHERE token IN (SELECT token FROM tickets WHERE expires<=?)", (now,))
         conn.execute("DELETE FROM tickets WHERE expires<=?", (now,))
         conn.execute("INSERT INTO tickets VALUES (?,?,?)", (token, eid, now + 3600))
         conn.executemany("INSERT INTO grants VALUES (?,?)", [(token, pid) for pid in found])
     session["verified_result"] = token
-    return jsonify(token=token, photos=[dict(id=pid, name=name) for pid, name in found.items()])
+    return jsonify(token=token, photos=[dict(id=pid, name=names[pid], sure=sure) for pid, sure in found.items()])
 
 
 def result_rows(token, pid=None):
@@ -442,26 +524,20 @@ def photo(token, pid):
     if not rows:
         abort(404)
     path = DATA / pid
-    download = request.args.get("download") == "1"
+    if request.args.get("download") != "1":
+        thumb = DATA / (pid + ".thumb")
+        if not thumb.is_file():
+            make_thumbnail(path)
+        return send_file(thumb, mimetype="image/jpeg")
     with Image.open(path) as image:
         mimetype = PHOTO_FORMATS[image.format][0]
-        if not download:
-            image.draft("RGB", (840, 840))
-            image.thumbnail((840, 840))
-            ImageOps.exif_transpose(image, in_place=True)
-            output = io.BytesIO()
-            image.convert("RGB").save(output, "JPEG", quality=85)
-            output.seek(0)
-            return send_file(output, mimetype="image/jpeg")
-    return send_file(path, download_name=rows[0]["name"], mimetype=mimetype,
-                     as_attachment=download)
+    return send_file(path, download_name=rows[0]["name"], mimetype=mimetype, as_attachment=True)
 
 
 @app.post("/result/<token>/zip")
 def archive(token):
     selected = set(request.form.getlist("ids"))
-    all_photos = request.form.get("scope") == "all"
-    rows = [row for row in result_rows(token) if all_photos or row["id"] in selected]
+    rows = [row for row in result_rows(token) if row["id"] in selected]
     if not rows:
         abort(404, "Select at least one photo.")
     temp = tempfile.TemporaryFile(dir=DATA)

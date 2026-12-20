@@ -10,6 +10,7 @@ let cameraRun = 0;
 let active = "";
 let selected = [];
 let uploading = false;
+let events = [];
 
 async function api(path, options) {
   let response;
@@ -49,7 +50,8 @@ function stopCamera() {
   stream = null;
   el("video").srcObject = null;
   el("video").hidden = true;
-  el("frame").hidden = false;
+  el("camera").classList.remove("live");
+  el("hint").textContent = "Your selfie preview appears here";
   el("openCamera").hidden = false;
   el("openCamera").disabled = !eventReady;
   el("cancelCamera").hidden = true;
@@ -57,20 +59,18 @@ function stopCamera() {
 
 el("openCamera").addEventListener("click", async () => {
   if (!el("consent").checked) {
-    el("status").textContent = "Confirm consent before opening the camera.";
+    el("status").textContent = "Tick the consent box first.";
     return;
   }
   if (!navigator.mediaDevices?.getUserMedia) {
-    el("status").textContent = "Open this event link over HTTPS in Safari or Chrome to use your camera.";
+    el("status").textContent = "Open this link over HTTPS in Safari or Chrome to use your camera.";
     return;
   }
   const run = ++cameraRun;
-  prepareBlinkModel();
-  el("openCamera").disabled = true;
+  const modelReady = prepareBlinkModel();
+  el("openCamera").hidden = true;
   el("cancelCamera").hidden = false;
   el("results").hidden = true;
-  el("gallery").replaceChildren();
-  el("zip").removeAttribute("action");
   el("status").textContent = "Allow camera access when your browser asks.";
   try {
     const camera = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"user"}, width:{ideal:960}},audio:false});
@@ -81,24 +81,21 @@ el("openCamera").addEventListener("click", async () => {
     stream = camera;
     const view = el("video");
     view.srcObject = stream;
-    await view.play();
-    if (run !== cameraRun) return;
-    const ticket = await api(eventPath(eid) + "/challenge", {method:"POST"});
-    if (run !== cameraRun) return;
     view.hidden = false;
-    el("frame").hidden = true;
-    el("openCamera").hidden = true;
-    el("status").textContent = "Look at the camera and blink once.";
-    if (!await captureLocalBlink(run, ticket) && run === cameraRun) {
-      await watchForBlink(run, ticket);
-    }
+    el("camera").classList.add("live");
+    el("hint").textContent = "Keep your face inside the oval";
+    await view.play();
+    el("status").textContent = "Getting blink detection ready… (first time only)";
+    const model = await modelReady;
+    if (run !== cameraRun) return;
+    await findByBlink(run, model);
   } catch (error) {
     if (run !== cameraRun) return;
     stopCamera();
     const cameraErrors = {
-      NotAllowedError:"Camera access was denied. Enable it in your browser settings and try again.",
-      NotFoundError:"No camera was detected. Connect a camera or open the link on your phone.",
-      NotReadableError:"The camera is busy or unavailable. Close other camera apps and try again."
+      NotAllowedError:"Camera access was denied. Allow it in your browser settings and try again.",
+      NotFoundError:"No camera was found. Open the link on your phone.",
+      NotReadableError:"The camera is busy. Close other camera apps and try again."
     };
     el("status").textContent = cameraErrors[error.name] || error.message;
   }
@@ -110,18 +107,22 @@ el("cancelCamera").addEventListener("click", () => {
 });
 window.addEventListener("pagehide", stopCamera);
 
-function frameFromCamera(maxSize = 960, quality = 0.9) {
+// Copying to a canvas is cheap; JPEG encoding happens only once a blink is complete.
+function snapshot() {
   const video = el("video");
-  if (!video.videoWidth) throw new Error("Wait for the camera preview, then try again.");
   const canvas = document.createElement("canvas");
-  const scale = Math.min(1, maxSize / Math.max(video.videoWidth, video.videoHeight));
+  const scale = Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight));
   canvas.width = Math.round(video.videoWidth * scale);
   canvas.height = Math.round(video.videoHeight * scale);
   canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+  return canvas;
+}
+
+function jpeg(canvas) {
   return new Promise((resolve, reject) => canvas.toBlob((blob) => {
     if (blob) resolve(blob);
     else reject(new Error("Could not capture the camera frame."));
-  }, "image/jpeg", quality));
+  }, "image/jpeg", 0.85));
 }
 
 const visionUrl = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21";
@@ -131,110 +132,76 @@ function prepareBlinkModel() {
     blinkModel = import(visionUrl + "/vision_bundle.mjs").then(async ({FaceLandmarker, FilesetResolver}) => {
       const files = await FilesetResolver.forVisionTasks(visionUrl + "/wasm");
       return FaceLandmarker.createFromOptions(files, {
-        baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"},
+        baseOptions:{modelAssetPath:"/models/face_landmarker.task"},
         runningMode:"VIDEO", numFaces:1, outputFaceBlendshapes:true
       });
-    }).catch(() => null);
+    }).catch(() => {
+      blinkModel = null;
+      throw new Error("Blink detection could not load. Check your internet connection and try again.");
+    });
+    blinkModel.catch(() => {});
   }
   return blinkModel;
 }
 
-async function captureLocalBlink(run, ticket) {
-  el("status").textContent = "Getting the camera ready…";
-  const model = await Promise.race([prepareBlinkModel(), new Promise(resolve => setTimeout(() => resolve(null), 2300))]);
-  if (!model || run !== cameraRun) return false;
+async function findByBlink(run, model) {
   const video = el("video");
-  let before, closed, lastVideoTime = -1;
-  const deadline = performance.now() + 16000;
-  el("status").textContent = "Look at the camera and blink once.";
+  const prompt = "Look at the camera and blink once.";
+  let ticket = null;
+  let before = null, closed = null, lastVideoTime = -1;
+  let deadline = performance.now() + 30000;
+  el("status").textContent = prompt;
   while (run === cameraRun && performance.now() < deadline) {
-    await new Promise(resolve => requestAnimationFrame(resolve));
-    if (run !== cameraRun) return true;
-    if (video.currentTime === lastVideoTime) continue;
+    if (!ticket) ticket = await api(eventPath(eid) + "/challenge", {method:"POST"});
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    if (run !== cameraRun) return;
+    if (!video.videoWidth || video.currentTime === lastVideoTime) continue;
     lastVideoTime = video.currentTime;
     const now = performance.now();
-    let categories;
-    try {
-      categories = model.detectForVideo(video, now).faceBlendshapes[0]?.categories;
-    } catch {
-      return false;
-    }
+    const categories = model.detectForVideo(video, now).faceBlendshapes[0]?.categories;
     if (!categories) {
       before = closed = null;
+      el("status").textContent = "Move your face into the oval.";
       continue;
     }
-    const left = categories.find(item => item.categoryName === "eyeBlinkLeft")?.score;
-    const right = categories.find(item => item.categoryName === "eyeBlinkRight")?.score;
-    if (Math.max(left, right) <= 0.30) {
-      const after = frameFromCamera(400, 0.76);
-      if (closed && now - closed.time < 650) {
+    if (el("status").textContent.startsWith("Move")) el("status").textContent = prompt;
+    const left = categories.find((item) => item.categoryName === "eyeBlinkLeft").score;
+    const right = categories.find((item) => item.categoryName === "eyeBlinkRight").score;
+    if (Math.max(left, right) <= 0.33) {
+      const frame = snapshot();
+      if (closed && now - closed.time < 1200) {
+        el("status").textContent = "Blink captured ✓ Finding your photos…";
         const body = new FormData();
-        for (const frame of await Promise.all([before.frame, closed.frame, after])) {
-          body.append("blink", frame, "blink.jpg");
+        for (const blob of await Promise.all([before.frame, closed.frame, frame].map(jpeg))) {
+          body.append("blink", blob, "blink.jpg");
         }
-        if (run !== cameraRun) return true;
-        body.append("consent", el("consent").checked ? "yes" : "no");
+        if (run !== cameraRun) return;
+        body.append("consent", "yes");
         body.append("challenge", ticket.challenge);
-        el("status").textContent = "Blink captured. Finding your photos…";
         const result = await api(eventPath(eid) + "/search", {method:"POST", body});
-        if (run !== cameraRun) return true;
+        if (run !== cameraRun) return;
         if (!result.waiting) {
           stopCamera();
           renderResults(result);
-          return true;
+          return;
         }
-        el("status").textContent = "Keep your face centered and blink once.";
+        el("status").textContent = "Almost. Hold still in good light and blink again.";
+        deadline = performance.now() + 30000;
+        closed = null;
       }
-      before = {frame:after, time:now};
+      before = {frame, time:now};
       closed = null;
-    } else if (!closed && before && now - before.time < 500 && Math.min(left, right) >= 0.64) {
-      closed = {frame:frameFromCamera(400, 0.76), time:now};
+    } else if (!closed && before && now - before.time < 1000 && Math.min(left, right) >= 0.45) {
+      closed = {frame:snapshot(), time:now};
     }
-  }
-  return false;
-}
-
-async function watchForBlink(run, ticket) {
-  el("status").textContent = "Look at the camera and blink once.";
-  const buffer = [];
-  const deadline = performance.now() + 24000;
-  let pending = null;
-  let nextSample = performance.now();
-  let lastSend = -Infinity;
-  while (run === cameraRun && performance.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, Math.max(0, nextSample - performance.now())));
-    if (run !== cameraRun) return;
-    nextSample = performance.now() + ticket.interval;
-    buffer.push(await frameFromCamera(400, 0.72));
-    if (buffer.length > ticket.frames) buffer.shift();
-    if (pending?.done) {
-      const {result, error} = pending;
-      pending = null;
-      if (error) throw error;
-      if (!result.waiting) {
-        stopCamera();
-        renderResults(result);
-        return;
-      }
-    }
-    if (pending || buffer.length !== ticket.frames || performance.now() - lastSend < 850) continue;
-    const body = new FormData();
-    buffer.forEach(frame => body.append("blink", frame, "blink.jpg"));
-    body.append("consent", el("consent").checked ? "yes" : "no");
-    body.append("challenge", ticket.challenge);
-    lastSend = performance.now();
-    const attempt = {done:false};
-    pending = attempt;
-    api(eventPath(eid) + "/search", {method:"POST", body})
-      .then(result => { attempt.result = result; }, error => { attempt.error = error; })
-      .finally(() => { attempt.done = true; });
   }
   if (run !== cameraRun) return;
-  throw new Error("No blink was verified. Start the camera again and blink once with your face centered in good light.");
+  throw new Error("No blink was seen. Face a light, remove glare from glasses and try again.");
 }
 
 function renderResults(result) {
   el("gallery").replaceChildren();
+  el("maybe").replaceChildren();
   el("zip").action = "/result/" + result.token + "/zip";
   result.photos.forEach((photo) => {
     const path = "/result/" + result.token + "/" + photo.id;
@@ -244,65 +211,111 @@ function renderResults(result) {
     image.src = path;
     image.alt = photo.name;
     image.loading = "lazy";
-    const label = document.createElement("label");
+    image.addEventListener("click", () => {
+      el("lightboxImage").src = path;
+      el("lightbox").showModal();
+    });
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
     checkbox.name = "ids";
-    checkbox.checked = true;
+    checkbox.checked = photo.sure;
     checkbox.value = photo.id;
-    label.append(checkbox, " Select photo");
+    checkbox.setAttribute("aria-label", "Select " + photo.name);
     const link = document.createElement("a");
     link.href = path + "?download=1";
-    link.textContent = "Download original";
-    tile.append(image, label, link);
-    el("gallery").append(tile);
+    link.textContent = "Download";
+    tile.append(image, checkbox, link);
+    el(photo.sure ? "gallery" : "maybe").append(tile);
   });
-  const count = result.photos.length;
-  el("count").textContent = count ? count + (count === 1 ? " possible match" : " possible matches") : "No matches found";
-  el("downloadActions").hidden = !count;
+  const sure = result.photos.filter((photo) => photo.sure).length;
+  const total = result.photos.length;
+  el("count").textContent = sure ? sure + (sure === 1 ? " photo of you" : " photos of you") : total ? "No certain matches" : "No matches found";
+  el("maybeBlock").hidden = sure === total;
+  el("selectAll").hidden = el("download").hidden = !total;
   el("results").hidden = false;
-  el("status").textContent = count ? "" : "Try again with brighter lighting and a clear view of your face.";
+  updateSelected();
+  el("status").textContent = total ? "" : "Try again with brighter light and a clear view of your face.";
+  el("openCamera").textContent = "Scan again";
+  if (total) el("results").scrollIntoView({behavior:"smooth"});
 }
 
-el("zip").addEventListener("submit", (event) => {
-  if (event.submitter?.value === "selected" && !el("gallery").querySelector("input:checked")) {
-    event.preventDefault();
-    el("status").textContent = "Select at least one photo first.";
-  }
+function updateSelected() {
+  const count = el("zip").querySelectorAll("input[name=ids]:checked").length;
+  el("download").textContent = "Download selected (" + count + ")";
+  el("download").disabled = !count;
+}
+el("zip").addEventListener("change", updateSelected);
+el("selectAll").addEventListener("click", () => {
+  el("zip").querySelectorAll("input[name=ids]").forEach((box) => box.checked = true);
+  updateSelected();
 });
 
 async function refreshEvents() {
-  const info = await api("/events");
-  el("events").replaceChildren(new Option("Select an event", ""));
-  info.events.forEach((event) => el("events").add(new Option(event.name + " · " + event.total + " photos", event.id)));
-  el("events").value = active;
+  events = (await api("/events")).events;
+  el("statEvents").textContent = events.length;
+  el("statPhotos").textContent = events.reduce((sum, item) => sum + item.total, 0);
+  el("events").replaceChildren(...events.map((item) => {
+    const row = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.disabled = uploading;
+    button.setAttribute("aria-current", item.id === active);
+    const name = document.createElement("span");
+    name.textContent = item.name;
+    const total = document.createElement("small");
+    total.textContent = item.total + " photos";
+    button.append(name, total);
+    button.addEventListener("click", () => setEvent(item.id));
+    row.append(button);
+    return row;
+  }));
+  if (!events.some((item) => item.id === active)) active = "";
+  showPanel();
+}
+
+function showPanel() {
+  const current = events.find((item) => item.id === active);
+  el("panel").hidden = !current;
+  el("empty").hidden = !!current;
+  if (!current) return;
+  el("panelName").textContent = current.name;
+  const url = new URL("/", location.origin);
+  url.searchParams.set("event", current.id);
+  el("link").value = url.href;
+  el("whatsapp").href = "https://wa.me/?text=" + encodeURIComponent("Find your photos from " + current.name + ": " + url.href);
+  const qr = eventPath(current.id) + "/qr.svg";
+  if (el("qr").getAttribute("src") !== qr) el("qr").src = qr;
+  el("qrDownload").href = qr + "?download=1";
+  el("upload").disabled = !selected.length || uploading;
 }
 
 function setEvent(id) {
   active = id;
-  el("share").hidden = !id;
-  el("upload").disabled = !id || !selected.length || uploading;
-  if (id) {
-    const url = new URL("/", location.origin);
-    url.searchParams.set("event", id);
-    el("link").value = url.href;
-  }
+  el("uploadStatus").textContent = "";
+  el("progress").hidden = true;
+  el("failures").hidden = true;
+  refreshEvents().catch((error) => el("adminStatus").textContent = error.message);
 }
 
-el("switch").addEventListener("click", async () => {
-  const showOrganizer = el("organizer").hidden;
+async function showOrganizer(show) {
   stopCamera();
-  el("guest").hidden = showOrganizer;
-  el("organizer").hidden = !showOrganizer;
-  el("switch").textContent = showOrganizer ? "Guest view" : "Organizer dashboard";
-  if (showOrganizer && organizerSignedIn) {
+  el("guest").hidden = show;
+  el("organizer").hidden = !show;
+  el("switch").textContent = show ? "Guest view" : "Organizer dashboard";
+  el("login").hidden = organizerSignedIn;
+  el("manage").hidden = !organizerSignedIn;
+  el("logout").hidden = !(show && organizerSignedIn);
+  if (show && organizerSignedIn) {
     try { await refreshEvents(); }
     catch (error) { el("adminStatus").textContent = error.message; }
   }
-});
+}
 
-el("login").hidden = organizerSignedIn;
-el("manage").hidden = !organizerSignedIn;
+el("switch").addEventListener("click", () => showOrganizer(el("organizer").hidden));
+el("logout").addEventListener("click", async () => {
+  await api("/logout", {method:"POST"});
+  location.reload();
+});
 
 el("login").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -310,10 +323,8 @@ el("login").addEventListener("submit", async (event) => {
     await api("/login", json({password:el("password").value}));
     organizerSignedIn = true;
     el("password").value = "";
-    el("login").hidden = true;
-    el("manage").hidden = false;
     el("adminStatus").textContent = "";
-    await refreshEvents();
+    await showOrganizer(true);
   } catch (error) {
     el("adminStatus").textContent = error.message;
   }
@@ -325,10 +336,9 @@ el("create").addEventListener("submit", async (event) => {
   button.disabled = true;
   try {
     const result = await api("/events", json({name:el("ename").value}));
-    setEvent(result.id);
     el("ename").value = "";
     el("adminStatus").textContent = "Event created.";
-    await refreshEvents();
+    setEvent(result.id);
   } catch (error) {
     el("adminStatus").textContent = error.message;
   } finally {
@@ -336,7 +346,6 @@ el("create").addEventListener("submit", async (event) => {
   }
 });
 
-el("events").addEventListener("change", () => setEvent(el("events").value));
 el("copyLink").addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(el("link").value);
@@ -347,14 +356,34 @@ el("copyLink").addEventListener("click", async () => {
   }
 });
 
-["folder", "files"].forEach((id) => el(id).addEventListener("change", (event) => {
-  selected = Array.from(event.target.files).filter((file) => file.type.startsWith("image/") || /\.(jpe?g|jfif|mpo|png|webp|hei[cf]|avif|tiff?|bmp|gif)$/i.test(file.name));
+el("deleteEvent").addEventListener("click", async () => {
+  const current = events.find((item) => item.id === active);
+  if (!current || !confirm("Delete “" + current.name + "” and its " + current.total + " photos? This cannot be undone.")) return;
+  try {
+    await api(eventPath(current.id), {method:"DELETE"});
+    el("adminStatus").textContent = "Event deleted.";
+    setEvent("");
+  } catch (error) {
+    el("adminStatus").textContent = error.message;
+  }
+});
+
+function choose(list) {
+  if (uploading) return;
+  selected = Array.from(list).filter((file) => file.type.startsWith("image/") || /\.(jpe?g|jfif|mpo|png|webp|hei[cf]|avif|tiff?|bmp|gif)$/i.test(file.name));
   const bytes = selected.reduce((total, file) => total + file.size, 0);
   const size = bytes >= 1e9 ? (bytes / 1e9).toFixed(2) + " GB" : (bytes / 1e6).toFixed(1) + " MB";
   el("selection").textContent = selected.length ? selected.length + " photos · " + size : "No supported photos selected.";
   el("upload").textContent = "Upload and index photos";
-  el("upload").disabled = !active || !selected.length || uploading;
+  el("upload").disabled = !active || !selected.length;
+}
+["dragover", "dragleave", "drop"].forEach((type) => el("drop").addEventListener(type, (event) => {
+  event.preventDefault();
+  el("drop").classList.toggle("over", type === "dragover");
+  if (type === "drop") choose(event.dataTransfer.files);
 }));
+
+["folder", "files"].forEach((id) => el(id).addEventListener("change", (event) => choose(event.target.files)));
 
 async function uploadPhoto(destination, file, onRetry) {
   if (file.size > 50 * 1024 * 1024) throw new Error("Each photo must be 50 MiB or smaller.");
@@ -388,9 +417,10 @@ el("upload").addEventListener("click", async () => {
   let duplicates = 0;
   let withoutFaces = 0;
   uploading = true;
-  const disabled = [el("upload"), el("events"), el("folder"), el("files"), el("create").querySelector("button")];
+  const disabled = [el("upload"), el("folder"), el("files"), el("create").querySelector("button"), el("deleteEvent"), ...el("events").querySelectorAll("button")];
   disabled.forEach((control) => control.disabled = true);
   el("progress").value = 0;
+  el("progress").hidden = false;
   el("failures").hidden = true;
   el("failures").replaceChildren();
   for (const [index, file] of files.entries()) {
@@ -428,3 +458,5 @@ el("upload").addEventListener("click", async () => {
 });
 
 loadGuest();
+if (eid) prepareBlinkModel();
+else if (organizerSignedIn) showOrganizer(true);
