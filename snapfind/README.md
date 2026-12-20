@@ -56,3 +56,7 @@ python app.py
 ```
 
 Use the same organizer password and the same `SNAPFIND_DATA` path if you previously set one. The captured blink frames are processed in memory and discarded. Old download sessions need to capture a fresh selfie after the upgrade.
+
+## Organizer analytics
+
+The Overview screen counts visitors, selfie scans and downloads per day and per event, with CSV export. Guests are identified only by a random ID; no name, IP address or selfie is stored.

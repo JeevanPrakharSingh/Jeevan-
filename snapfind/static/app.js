@@ -19,11 +19,11 @@ async function api(path, options) {
   } catch {
     throw Object.assign(new Error("Connection interrupted. Retry the failed photos."), {retryable:true});
   }
-  if ([502, 503, 504].includes(response.status) && !response.headers.get("content-type")?.includes("application/json")) {
+  if ((response.status >= 500 || response.status === 429) && !response.headers.get("content-type")?.includes("application/json")) {
     throw Object.assign(new Error("Server temporarily unavailable. Retry the failed photos."), {retryable:true});
   }
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || "Request failed. Please try again.");
+  if (!response.ok) throw Object.assign(new Error(data.error || "Request failed. Please try again."), {status:response.status});
   return data;
 }
 
@@ -254,6 +254,9 @@ async function refreshEvents() {
   events = (await api("/events")).events;
   el("statEvents").textContent = events.length;
   el("statPhotos").textContent = events.reduce((sum, item) => sum + item.total, 0);
+  const filtered = el("filterEvent").value;
+  el("filterEvent").replaceChildren(new Option("All events", ""), ...events.map((item) => new Option(item.name, item.id)));
+  el("filterEvent").value = events.some((item) => item.id === filtered) ? filtered : "";
   el("events").replaceChildren(...events.map((item) => {
     const row = document.createElement("li");
     const button = document.createElement("button");
@@ -302,14 +305,91 @@ async function showOrganizer(show) {
   el("guest").hidden = show;
   el("organizer").hidden = !show;
   el("switch").textContent = show ? "Guest view" : "Organizer dashboard";
+  document.body.classList.toggle("admin", show && organizerSignedIn);
   el("login").hidden = organizerSignedIn;
   el("manage").hidden = !organizerSignedIn;
   el("logout").hidden = !(show && organizerSignedIn);
   if (show && organizerSignedIn) {
-    try { await refreshEvents(); }
+    try { await refreshEvents(); await showView(view); }
     catch (error) { el("adminStatus").textContent = error.message; }
   }
 }
+
+let view = "overview";
+let report;
+async function showView(name) {
+  view = name;
+  el("overview").hidden = name !== "overview";
+  el("eventsView").hidden = name !== "events";
+  el("viewTitle").textContent = name === "overview" ? "Overview" : "Events";
+  document.querySelectorAll("[data-view]").forEach((button) => button.setAttribute("aria-current", button.dataset.view === name));
+  if (name === "overview") await loadReport();
+}
+document.querySelectorAll("[data-view]").forEach((button) => button.addEventListener("click", () =>
+  showView(button.dataset.view).catch((error) => el("adminStatus").textContent = error.message)));
+
+async function loadReport() {
+  const query = new URLSearchParams({event:el("filterEvent").value, days:el("filterDays").value});
+  el("csv").href = "/analytics.csv?" + query;
+  report = await api("/analytics?" + query);
+  const totals = report.totals;
+  el("kVisitors").textContent = totals.visitors;
+  el("kVisits").textContent = totals.visits + " page visits";
+  el("kScanned").textContent = totals.guests_scanned;
+  el("kScans").textContent = totals.scans + " selfie scans";
+  el("kDownloaded").textContent = totals.guests_downloaded;
+  el("kDownloads").textContent = totals.downloads + " downloads";
+  el("kPhotos").textContent = totals.photos_downloaded;
+  el("kMobile").textContent = report.people ? Math.round(100 * report.mobile / report.people) + "% of guests on mobile" : "No guests yet";
+  drawChart();
+  fill("eventRows", report.events.map((item) => [item.name, item.visitors, item.guests_scanned, item.guests_downloaded, item.photos_downloaded]), "No guest activity in this period.");
+  const labels = {visit:"Opened the page", scan:"Found photos", download:"Downloaded a photo", zip:"Downloaded a ZIP"};
+  fill("recentRows", report.recent.map((item) => [
+    new Date(item.at * 1000).toLocaleString("en-IN", {day:"2-digit", month:"short", hour:"2-digit", minute:"2-digit"}),
+    item.event, "Guest " + item.visitor, labels[item.kind] + (item.photos ? " (" + item.photos + ")" : ""), item.mobile ? "Mobile" : "Computer"
+  ]), "Nothing yet. Share a guest link to get started.");
+}
+
+function fill(id, rows, emptyText) {
+  el(id).replaceChildren(...(rows.length ? rows : [[emptyText]]).map((cells) => {
+    const row = document.createElement("tr");
+    cells.forEach((value) => {
+      const cell = document.createElement("td");
+      cell.textContent = value;
+      if (!rows.length) cell.colSpan = 5;
+      row.append(cell);
+    });
+    return row;
+  }));
+}
+
+function drawChart() {
+  const metric = el("metric").value;
+  const unit = el("metric").selectedOptions[0].textContent.toLowerCase();
+  const max = Math.max(...report.daily.map((day) => day[metric]), 0);
+  const top = Math.max(4, Math.ceil(max / 4) * 4);
+  el("yTop").textContent = top;
+  el("yMid").textContent = top / 2;
+  el("chart").setAttribute("aria-label", "Daily " + unit + " for the last " + report.daily.length + " days");
+  el("chart").replaceChildren(...report.daily.map((day) => {
+    const column = document.createElement("div");
+    column.className = "column";
+    column.tabIndex = 0;
+    column.dataset.tip = day.date + ": " + day[metric] + " " + unit;
+    column.setAttribute("aria-label", column.dataset.tip);
+    const bar = document.createElement("i");
+    bar.style.height = (100 * day[metric] / top) + "%";
+    column.append(bar);
+    return column;
+  }));
+  el("xFirst").textContent = report.daily[0].date;
+  el("xLast").textContent = report.daily.at(-1).date;
+  fill("dailyRows", report.daily.map((day) => [day.date, day.visitors, day.guests_scanned, day.guests_downloaded, day.photos_downloaded]), "");
+}
+
+el("metric").addEventListener("change", drawChart);
+["filterEvent", "filterDays", "refresh"].forEach((id) => el(id).addEventListener(id === "refresh" ? "click" : "change", () =>
+  loadReport().catch((error) => el("adminStatus").textContent = error.message)));
 
 el("switch").addEventListener("click", () => showOrganizer(el("organizer").hidden));
 el("logout").addEventListener("click", async () => {
@@ -339,6 +419,7 @@ el("create").addEventListener("submit", async (event) => {
     el("ename").value = "";
     el("adminStatus").textContent = "Event created.";
     setEvent(result.id);
+    await showView("events");
   } catch (error) {
     el("adminStatus").textContent = error.message;
   } finally {
@@ -385,28 +466,69 @@ function choose(list) {
 
 ["folder", "files"].forEach((id) => el(id).addEventListener("change", (event) => choose(event.target.files)));
 
-async function uploadPhoto(destination, file, onRetry) {
-  if (file.size > 50 * 1024 * 1024) throw new Error("Each photo must be 50 MiB or smaller.");
-  let bytes;
+const UPLOAD_LIMIT = 50 * 1024 * 1024;
+const MAX_EDGE = 4096;
+const RETRY_WAITS = [2, 5, 10, 20, 30, 30]; // seconds: long enough to outlast a free server restarting
+
+// Shrinking big photos on this device keeps uploads quick and the server within its memory.
+// Files the browser cannot decode (for example HEIC outside Safari) are sent unchanged.
+async function prepareUpload(file) {
+  if (!el("optimise").checked) return null;
+  let bitmap;
   try {
-    bytes = await file.arrayBuffer();
+    bitmap = await createImageBitmap(file, {imageOrientation:"from-image"});
   } catch {
-    throw new Error("This browser could not read the selected photo. Save a local copy and select it again in Chrome or Safari.");
+    return null;
   }
-  // Detach the request body from the mobile photo picker's file handle.
-  const photo = new Blob([bytes], {type:file.type || "application/octet-stream"});
+  try {
+    const scale = Math.min(1, MAX_EDGE / Math.max(bitmap.width, bitmap.height));
+    if (scale === 1 && file.size <= 4 * 1024 * 1024) return null;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    const context = canvas.getContext("2d");
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.imageSmoothingQuality = "high";
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.9));
+    canvas.width = canvas.height = 0;
+    return blob;
+  } finally {
+    bitmap.close();
+  }
+}
+
+async function uploadPhoto(destination, file, onRetry) {
+  let photo = await prepareUpload(file);
+  let name = file.name;
+  if (photo) {
+    name = name.replace(/\.[^.]*$/, "") + ".jpg";
+  } else {
+    if (file.size > UPLOAD_LIMIT) throw new Error("Larger than 50 MB and this browser cannot shrink it. Export it as JPG.");
+    let bytes;
+    try {
+      bytes = await file.arrayBuffer();
+    } catch {
+      throw new Error("This browser could not read the selected photo. Save a local copy and select it again.");
+    }
+    // Detach the request body from the mobile photo picker's file handle.
+    photo = new Blob([bytes], {type:file.type || "application/octet-stream"});
+  }
   const body = new FormData();
-  body.append("photo", photo, file.name);
+  body.append("photo", photo, name);
   for (let attempt = 0; ; attempt++) {
     try {
       return await api(eventPath(destination) + "/photos", {method:"POST", body});
     } catch (error) {
-      if (!error.retryable || attempt >= 2) throw error;
+      if (!error.retryable || attempt >= RETRY_WAITS.length) throw error;
       onRetry(attempt + 1);
-      await new Promise((resolve) => setTimeout(resolve, (attempt + 1) * 1500));
+      await new Promise((resolve) => setTimeout(resolve, RETRY_WAITS[attempt] * 1000));
     }
   }
 }
+
+window.addEventListener("beforeunload", (event) => { if (uploading) event.preventDefault(); });
 
 el("upload").addEventListener("click", async () => {
   if (!active || !selected.length || uploading) return;
@@ -419,6 +541,9 @@ el("upload").addEventListener("click", async () => {
   uploading = true;
   const disabled = [el("upload"), el("folder"), el("files"), el("create").querySelector("button"), el("deleteEvent"), ...el("events").querySelectorAll("button")];
   disabled.forEach((control) => control.disabled = true);
+  let stopped = "";
+  let wakeLock;
+  try { wakeLock = await navigator.wakeLock?.request("screen"); } catch {}
   el("progress").value = 0;
   el("progress").hidden = false;
   el("failures").hidden = true;
@@ -427,7 +552,7 @@ el("upload").addEventListener("click", async () => {
     el("uploadStatus").textContent = "Processing " + (index + 1) + "/" + files.length + " · " + file.name;
     try {
       const result = await uploadPhoto(destination, file, (retry) => {
-        el("uploadStatus").textContent = "Retrying " + file.name + " · attempt " + (retry + 1) + "/3";
+        el("uploadStatus").textContent = "Server busy. Retrying " + file.name + " · attempt " + (retry + 1) + "/" + (RETRY_WAITS.length + 1);
       });
       if (result.duplicate) duplicates++;
       else {
@@ -441,10 +566,19 @@ el("upload").addEventListener("click", async () => {
         item.textContent = file.name + " · " + error.message;
         el("failures").append(item);
       }
+      // A lost event or sign-in affects every remaining photo, so stop instead of failing each one.
+      if (error.status === 403 || error.status === 404) {
+        stopped = error.status === 403 ? "Upload stopped: sign in again, then retry."
+          : "Upload stopped: the server restarted and this event no longer exists. Create it again.";
+        failed.push(...files.slice(index + 1));
+        break;
+      }
     }
     el("progress").value = ((index + 1) / files.length) * 100;
   }
-  el("uploadStatus").textContent = uploaded + " saved · " + duplicates + " duplicates · " + failed.length + " failed" +
+  wakeLock?.release().catch(() => {});
+  el("uploadStatus").textContent = (stopped ? stopped + " " : "") + "Selected " + files.length + " · saved " + uploaded +
+    " · already uploaded " + duplicates + " · failed " + failed.length +
     (withoutFaces ? " · " + withoutFaces + " saved without a detected face" : "");
   el("failures").hidden = !failed.length;
   selected = failed;

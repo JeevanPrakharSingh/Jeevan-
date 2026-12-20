@@ -1,3 +1,4 @@
+import csv
 import hashlib
 import io
 import os
@@ -55,6 +56,8 @@ MATCH_SCORE = 0.40
 MAYBE_SCORE = 0.33
 ANCHOR_SCORE = 0.52
 ANCHOR_LINK = 0.55
+# Formats other than JPEG must be decoded at full size; larger ones can exhaust a 512 MB server.
+MAX_DECODE_PIXELS = 30_000_000
 ALBUM_SIZE = 2000
 DETECT_SIZE = 800
 THUMB_SIZE = 840
@@ -86,6 +89,8 @@ with db() as conn:
         CREATE TABLE IF NOT EXISTS uploads(event TEXT,digest TEXT,photo TEXT,PRIMARY KEY(event,digest));
         CREATE TABLE IF NOT EXISTS challenges(id TEXT PRIMARY KEY,event TEXT,guest TEXT,direction INTEGER,expires INTEGER);
         CREATE TABLE IF NOT EXISTS attempts(bucket TEXT PRIMARY KEY,count INTEGER,expires INTEGER);
+        CREATE TABLE IF NOT EXISTS activity(event TEXT,kind TEXT,visitor TEXT,photos INTEGER,mobile INTEGER,at INTEGER);
+        CREATE INDEX IF NOT EXISTS activity_at ON activity(at);
         CREATE INDEX IF NOT EXISTS photo_event ON photos(event);
         CREATE INDEX IF NOT EXISTS face_photo ON faces(photo);
         CREATE INDEX IF NOT EXISTS grant_token ON grants(token);
@@ -274,7 +279,7 @@ def delete_event(eid):
         ids = [row["id"] for row in conn.execute("SELECT id FROM photos WHERE event=?", (eid,))]
         conn.execute("DELETE FROM faces WHERE photo IN (SELECT id FROM photos WHERE event=?)", (eid,))
         conn.execute("DELETE FROM grants WHERE photo IN (SELECT id FROM photos WHERE event=?)", (eid,))
-        for table in ("photos", "uploads", "tickets", "challenges"):
+        for table in ("photos", "uploads", "tickets", "challenges", "activity"):
             conn.execute(f"DELETE FROM {table} WHERE event=?", (eid,))
         conn.execute("DELETE FROM events WHERE id=?", (eid,))
     for pid in ids:
@@ -323,6 +328,96 @@ def create_event():
     return jsonify(id=eid)
 
 
+TZ_OFFSET = 19800  # India Standard Time, used for daily totals
+KINDS = ("visit", "scan", "download", "zip")
+
+
+def record(eid, kind, photos=0):
+    """Anonymous usage counts for the organizer: no name, IP address or selfie is stored."""
+    if session.get("admin"):
+        return
+    guest = session.setdefault("guest", secrets.token_urlsafe(24))
+    visitor = hashlib.sha256(guest.encode()).hexdigest()[:12]
+    mobile = any(word in request.user_agent.string for word in ("Mobi", "Android", "iPhone", "iPad"))
+    with db() as conn:
+        conn.execute("INSERT INTO activity VALUES (?,?,?,?,?,?)",
+                     (eid, kind, visitor, photos, int(mobile), int(time.time())))
+
+
+def summarise(rows):
+    result = {kind: 0 for kind in KINDS}
+    people = {kind: set() for kind in KINDS}
+    downloaded, saved = 0, set()
+    for row in rows:
+        result[row["kind"]] += 1
+        people[row["kind"]].add(row["visitor"])
+        if row["kind"] in ("download", "zip"):
+            downloaded += row["photos"]
+            saved.add(row["visitor"])
+    return dict(visits=result["visit"], visitors=len(people["visit"]), scans=result["scan"],
+                guests_scanned=len(people["scan"]), downloads=result["download"] + result["zip"],
+                guests_downloaded=len(saved), photos_downloaded=downloaded)
+
+
+def activity_rows(eid, days):
+    since = (int(time.time()) + TZ_OFFSET) // 86400 * 86400 - (days - 1) * 86400 - TZ_OFFSET
+    query = """SELECT a.*,e.name FROM activity a JOIN events e ON e.id=a.event WHERE a.at>=?"""
+    args = [since]
+    if eid:
+        query += " AND a.event=?"
+        args.append(eid)
+    with db() as conn:
+        return conn.execute(query + " ORDER BY a.at DESC, a.rowid DESC", args).fetchall(), since
+
+
+def report_filters():
+    days = request.args.get("days", default=14, type=int)
+    return request.args.get("event", ""), min(max(days, 1), 90)
+
+
+@app.get("/analytics")
+@admin
+def analytics():
+    eid, days = report_filters()
+    rows, since = activity_rows(eid, days)
+    daily = [[] for _ in range(days)]
+    events = {}
+    for row in rows:
+        index = (row["at"] - since) // 86400
+        if 0 <= index < days:
+            daily[index].append(row)
+        events.setdefault((row["event"], row["name"]), []).append(row)
+    return jsonify(
+        totals=summarise(rows),
+        mobile=len({row["visitor"] for row in rows if row["mobile"]}),
+        people=len({row["visitor"] for row in rows}),
+        daily=[dict(date=time.strftime("%d %b", time.gmtime(since + TZ_OFFSET + i * 86400)), **summarise(day))
+               for i, day in enumerate(daily)],
+        events=sorted((dict(name=name, **summarise(items)) for (_, name), items in events.items()),
+                      key=lambda item: -item["visitors"]),
+        recent=[dict(event=row["name"], kind=row["kind"], visitor=row["visitor"][:6], photos=row["photos"],
+                     mobile=bool(row["mobile"]), at=row["at"]) for row in rows[:40]],
+    )
+
+
+@app.get("/analytics.csv")
+@admin
+def analytics_csv():
+    eid, days = report_filters()
+    rows, _ = activity_rows(eid, days)
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Time (IST)", "Event", "Action", "Guest ID", "Photos", "Device"])
+    for row in rows:
+        name = row["name"]
+        if name.startswith(("=", "+", "-", "@")):
+            name = "'" + name  # keep spreadsheets from running an event name as a formula
+        writer.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(row["at"] + TZ_OFFSET)), name,
+                         row["kind"], row["visitor"], row["photos"], "Mobile" if row["mobile"] else "Computer"])
+    data = io.BytesIO(output.getvalue().encode("utf-8-sig"))
+    return send_file(data, mimetype="text/csv", as_attachment=True, download_name="CaptureView-activity.csv")
+
+
 def event_details(eid):
     with db() as conn:
         row = conn.execute("""SELECT e.name,COUNT(p.id) AS total FROM events e
@@ -336,6 +431,7 @@ def event_details(eid):
 @app.get("/events/<eid>")
 def event(eid):
     row = event_details(eid)
+    record(eid, "visit")
     return jsonify(name=row["name"], ready=row["total"] > 0)
 
 
@@ -352,7 +448,7 @@ def upload(eid):
     for chunk in iter(lambda: photo.stream.read(1024 * 1024), b""):
         size += len(chunk)
         if size > LIMIT:
-            abort(413, "Each photo must be 50 MiB or smaller.")
+            abort(413, "Each photo must be 50 MiB or smaller. Keep “Optimise large photos” on.")
         digest.update(chunk)
     fingerprint = digest.hexdigest()
     photo.stream.seek(0)
@@ -366,6 +462,8 @@ def upload(eid):
         with upload_lock, Image.open(photo.stream) as original:
             if original.format not in PHOTO_FORMATS:
                 abort(415, f"{original.format} images are unsupported. Use JPG, MPO, PNG, WebP, HEIC, AVIF, TIFF, BMP or GIF.")
+            if original.format not in ("JPEG", "MPO") and original.width * original.height > MAX_DECODE_PIXELS:
+                abort(413, "This photo is too large to open here. Export it as JPG, or upload it from Safari on a Mac or iPhone.")
             _, extensions = PHOTO_FORMATS[original.format]
             suffix = Path(name).suffix.lower()
             if suffix not in extensions:
@@ -502,13 +600,14 @@ def search(eid):
         conn.execute("INSERT INTO tickets VALUES (?,?,?)", (token, eid, now + 3600))
         conn.executemany("INSERT INTO grants VALUES (?,?)", [(token, pid) for pid in found])
     session["verified_result"] = token
+    record(eid, "scan", len(found))
     return jsonify(token=token, photos=[dict(id=pid, name=names[pid], sure=sure) for pid, sure in found.items()])
 
 
 def result_rows(token, pid=None):
     if not secrets.compare_digest(session.get("verified_result", ""), token):
         abort(404, "Results expired or belong to another browser session.")
-    query = """SELECT p.id,p.name FROM grants g JOIN photos p ON p.id=g.photo
+    query = """SELECT p.id,p.name,p.event FROM grants g JOIN photos p ON p.id=g.photo
                JOIN tickets t ON t.token=g.token WHERE g.token=? AND t.expires>?"""
     args = (token, int(time.time()))
     if pid is not None:
@@ -531,6 +630,7 @@ def photo(token, pid):
         return send_file(thumb, mimetype="image/jpeg")
     with Image.open(path) as image:
         mimetype = PHOTO_FORMATS[image.format][0]
+    record(rows[0]["event"], "download", 1)
     return send_file(path, download_name=rows[0]["name"], mimetype=mimetype, as_attachment=True)
 
 
@@ -546,7 +646,8 @@ def archive(token):
             for row in rows:
                 output.write(DATA / row["id"], row["id"] + "_" + row["name"])
         temp.seek(0)
-        return send_file(temp, download_name="Capture-View-photos.zip", as_attachment=True, mimetype="application/zip")
+        record(rows[0]["event"], "zip", len(rows))
+        return send_file(temp, download_name="CaptureView-photos.zip", as_attachment=True, mimetype="application/zip")
     except Exception:
         temp.close()
         raise

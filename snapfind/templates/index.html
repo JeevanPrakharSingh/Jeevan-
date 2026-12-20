@@ -4,14 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta name="theme-color" content="#0f1630">
-<title>Capture View · Event photo gallery</title>
-<link rel="stylesheet" href="/static/app.css?v=3">
-<script src="/static/app.js?v=3" defer></script>
+<meta name="theme-color" content="#11284c">
+<title>CaptureView · Event photo gallery</title>
+<link rel="stylesheet" href="/static/app.css?v=6">
+<script src="/static/app.js?v=6" defer></script>
 </head>
 <body data-event="{{ event }}" data-admin="{{ 'yes' if admin else 'no' }}">
 <header>
-  <a class="brand" href="/"><span class="logo" aria-hidden="true"></span>Capture <b>View</b></a>
+  <a class="brand" href="/"><strong>CaptureView</strong><span>by Innovatiview</span></a>
   <nav>
     <button type="button" id="switch" class="ghost">Organizer dashboard</button>
     <button type="button" id="logout" class="ghost" hidden>Sign out</button>
@@ -68,23 +68,47 @@
     <input id="password" type="password" autocomplete="current-password" required>
     <button>Sign in</button>
   </form>
-  <div id="manage" hidden>
-    <div class="heading">
-      <div><span class="eyebrow">Organizer</span><h1>Event dashboard</h1></div>
-      <div class="stats">
-        <div><b id="statEvents">0</b><span>Events</span></div>
-        <div><b id="statPhotos">0</b><span>Photos</span></div>
+  <div id="manage" class="shell" hidden>
+    <aside class="side">
+      <button type="button" data-view="overview">Overview</button>
+      <button type="button" data-view="events">Events &amp; uploads</button>
+      <div class="totals"><p><b id="statEvents">0</b> events</p><p><b id="statPhotos">0</b> photos</p></div>
+    </aside>
+    <div class="content">
+      <h1 id="viewTitle">Overview</h1>
+      <div id="overview" class="stack">
+        <div class="filters">
+          <label>Event<select id="filterEvent"><option value="">All events</option></select></label>
+          <label>Period<select id="filterDays"><option value="1">Today</option><option value="7">Last 7 days</option><option value="14" selected>Last 14 days</option><option value="30">Last 30 days</option><option value="90">Last 90 days</option></select></label>
+          <button type="button" id="refresh" class="secondary">Refresh</button>
+          <a id="csv" class="button secondary" href="/analytics.csv">Export CSV</a>
+        </div>
+        <div class="kpis">
+          <div class="card kpi"><span>Visitors</span><b id="kVisitors">0</b><small id="kVisits">&nbsp;</small></div>
+          <div class="card kpi"><span>Guests who found photos</span><b id="kScanned">0</b><small id="kScans">&nbsp;</small></div>
+          <div class="card kpi"><span>Guests who downloaded</span><b id="kDownloaded">0</b><small id="kDownloads">&nbsp;</small></div>
+          <div class="card kpi"><span>Photos downloaded</span><b id="kPhotos">0</b><small id="kMobile">&nbsp;</small></div>
+        </div>
+        <div class="card stack">
+          <div class="card-head"><h2>Daily traffic</h2>
+            <select id="metric" aria-label="Chart measure"><option value="visitors">Visitors</option><option value="guests_scanned">Guests who found photos</option><option value="guests_downloaded">Guests who downloaded</option><option value="photos_downloaded">Photos downloaded</option></select></div>
+          <div class="plot"><div class="yaxis"><span id="yTop"></span><span id="yMid"></span><span>0</span></div><div id="chart" class="chart" role="group"></div></div>
+          <div class="xaxis"><span id="xFirst"></span><span id="xLast"></span></div>
+          <details><summary>Show as table</summary><div class="table"><table><thead><tr><th>Date</th><th>Visitors</th><th>Found photos</th><th>Downloaded</th><th>Photos</th></tr></thead><tbody id="dailyRows"></tbody></table></div></details>
+        </div>
+        <div class="card stack"><h2>By event</h2><div class="table"><table><thead><tr><th>Event</th><th>Visitors</th><th>Found photos</th><th>Downloaded</th><th>Photos</th></tr></thead><tbody id="eventRows"></tbody></table></div></div>
+        <div class="card stack"><h2>Recent activity</h2><div class="table"><table><thead><tr><th>Time</th><th>Event</th><th>Guest</th><th>Action</th><th>Device</th></tr></thead><tbody id="recentRows"></tbody></table></div></div>
       </div>
-    </div>
+      <div id="eventsView" hidden>
     <div class="layout">
-      <aside class="card stack">
+      <div class="card stack">
         <form id="create" class="stack">
           <label for="ename">New event</label>
           <input id="ename" maxlength="120" placeholder="e.g. Diwali celebration" required>
           <button>Create event</button>
         </form>
         <ul id="events" class="events"></ul>
-      </aside>
+      </div>
       <div>
         <div id="empty" class="card empty">Create an event or pick one from the list.</div>
         <div id="panel" class="stack" hidden>
@@ -104,12 +128,13 @@
           <div class="card stack">
             <h2>Upload photos</h2>
             <div id="drop" class="drop">
-              <p><b>Drag photos here</b><br>JPG, PNG, HEIC, WebP and more · up to 50 MB each</p>
+              <p><b>Drag photos here</b><br>JPG, PNG, HEIC, WebP and more · large photos welcome</p>
               <div class="actions">
                 <label class="button">Choose photos<input id="files" type="file" accept="image/*,.mpo,.heic,.heif,.avif,.tif,.tiff" multiple></label>
                 <label class="button secondary">Choose folder<input id="folder" type="file" webkitdirectory multiple></label>
               </div>
             </div>
+            <label class="consent"><input id="optimise" type="checkbox" checked><span><b>Optimise large photos</b> (recommended). Resizes to 4096 px before uploading, so uploads are faster and more reliable. Turn off to keep original files.</span></label>
             <p id="selection">No photos chosen yet.</p>
             <button type="button" id="upload" disabled>Upload and index photos</button>
             <progress id="progress" max="100" value="0" aria-label="Upload progress" hidden></progress>
@@ -118,6 +143,8 @@
           </div>
           <button type="button" id="deleteEvent" class="danger">Delete this event and its photos</button>
         </div>
+      </div>
+    </div>
       </div>
     </div>
   </div>

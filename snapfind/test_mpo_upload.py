@@ -37,6 +37,7 @@ def test_mpo_upload():
             assert saved.size == (1500, 1000)
             red, _, blue = saved.getpixel((160, 110))
             assert red > 240 and blue < 15
+        test_analytics()
         print("MPO regression passed: camera .JPG indexed, primary JPEG stored, duplicate skipped", flush=True)
 
 
@@ -58,6 +59,23 @@ def test_matching():
     assert found == {"a": True, "b": True, "c": False}, found
     assert match_faces([selfie], []) == {}
     print("Matching regression passed", flush=True)
+
+
+def test_analytics():
+    from app import app
+
+    organizer, guest = app.test_client(), app.test_client()
+    assert organizer.post("/login", json={"password": "local-test-only"}).status_code == 200
+    event_id = organizer.post("/events", json={"name": "=Stats"}).json["id"]
+    assert guest.get(f"/events/{event_id}").status_code == 200
+    assert guest.get(f"/events/{event_id}").status_code == 200
+    organizer.get(f"/events/{event_id}")  # the organizer's own visits are not counted
+    report = organizer.get(f"/analytics?event={event_id}&days=7").json
+    assert report["totals"]["visits"] == 2 and report["totals"]["visitors"] == 1, report
+    assert len(report["daily"]) == 7 and report["daily"][-1]["visitors"] == 1
+    assert "'=Stats" in organizer.get("/analytics.csv").get_data(as_text=True)
+    assert guest.get("/analytics").status_code == 403
+    print("Analytics regression passed", flush=True)
 
 
 if __name__ == "__main__":
