@@ -60,3 +60,13 @@ Use the same organizer password and the same `SNAPFIND_DATA` path if you previou
 ## Organizer analytics
 
 The Overview screen counts visitors, selfie scans and downloads per day and per event, with CSV export. Guests are identified only by a random ID; no name, IP address or selfie is stored.
+
+## Permanent storage (free hosts)
+
+Without a persistent disk, set these four variables to keep events, photos and analytics in a private S3-compatible bucket. Backblaze B2 includes 10 GB free.
+
+1. Create a B2 account and a **private** bucket. In the bucket's Lifecycle Settings choose **Keep only the last version**, otherwise old database snapshots accumulate.
+2. Create an Application Key limited to that bucket with read and write access.
+3. On Render, open the service, then Environment, and add `STORAGE_ENDPOINT` (the bucket's S3 endpoint), `STORAGE_BUCKET`, `STORAGE_KEY_ID` (keyID) and `STORAGE_SECRET` (applicationKey).
+
+The index is backed up within a few seconds of a change. Run one instance only, and avoid redeploying while guests or uploads are active.

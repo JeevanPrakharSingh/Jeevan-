@@ -6,8 +6,8 @@
 <meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#11284c">
 <title>CaptureView · Event photo gallery</title>
-<link rel="stylesheet" href="/static/app.css?v=6">
-<script src="/static/app.js?v=6" defer></script>
+<link rel="stylesheet" href="/static/app.css?v=7">
+<script src="/static/app.js?v=7" defer></script>
 </head>
 <body data-event="{{ event }}" data-admin="{{ 'yes' if admin else 'no' }}">
 <header>
@@ -76,6 +76,7 @@
     </aside>
     <div class="content">
       <h1 id="viewTitle">Overview</h1>
+      <p id="temporary" class="warning" role="alert" hidden><b>Temporary storage.</b> Events, photos and these numbers are erased when the server restarts. Add the storage settings on your host to keep them.</p>
       <div id="overview" class="stack">
         <div class="filters">
           <label>Event<select id="filterEvent"><option value="">All events</option></select></label>

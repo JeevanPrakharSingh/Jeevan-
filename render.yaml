@@ -7,6 +7,14 @@ services:
     envVars:
       - key: ADMIN_PASSWORD
         sync: false
+      - key: STORAGE_ENDPOINT
+        sync: false
+      - key: STORAGE_BUCKET
+        sync: false
+      - key: STORAGE_KEY_ID
+        sync: false
+      - key: STORAGE_SECRET
+        sync: false
       - key: SECRET_KEY
         generateValue: true
       - key: SNAPFIND_HTTPS

@@ -3,6 +3,7 @@ import hashlib
 import io
 import os
 import secrets
+import signal
 import sqlite3
 import tempfile
 import threading
@@ -24,10 +25,16 @@ from werkzeug.utils import secure_filename
 
 from liveness import (FRAME_COUNT, LIVENESS_ERROR, MAX_FRAME_BYTES,
                       MODEL as LIVENESS_MODEL, blink_states, confirmed_blink)
+from storage import Storage
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("SNAPFIND_DATA", BASE / "data")).resolve()
 DATA.mkdir(parents=True, exist_ok=True)
+store = Storage()
+# After a restart on a host without a disk, bring the index back before serving anyone.
+# A storage error stops startup, so an empty database can never overwrite the saved one.
+if not (DATA / "index.db").exists():
+    store.fetch("index.db", DATA / "index.db")
 MODELS = [BASE / "models" / name for name in (
     "face_detection_yunet_2023mar.onnx", "face_recognition_sface_2021dec.onnx",
 )]
@@ -74,6 +81,8 @@ def db():
     try:
         with conn:
             yield conn
+        if conn.total_changes:
+            store.dirty = True
     finally:
         conn.close()
 
@@ -95,6 +104,42 @@ with db() as conn:
         CREATE INDEX IF NOT EXISTS face_photo ON faces(photo);
         CREATE INDEX IF NOT EXISTS grant_token ON grants(token);
     """)
+
+
+def backup_now():
+    try:
+        store.flush(DATA / "index.db")
+    except Exception:
+        app.logger.exception("Database backup failed; will retry")
+
+
+def stored_file(name):
+    """Local path of a photo or thumbnail, fetched from storage if the disk was wiped."""
+    path = DATA / name
+    if not path.is_file():
+        try:
+            store.fetch(name, path)
+        except OSError:
+            app.logger.exception("Could not fetch %s", name)
+            abort(503, "Photo storage is busy. Try again shortly.")
+    return path
+
+
+def remove_photo(pid):
+    for name in (pid, pid + ".thumb"):
+        (DATA / name).unlink(missing_ok=True)
+        store.delete(name)
+
+
+if store.enabled:
+    store.flush_forever(DATA / "index.db")
+
+    def shut_down(*_):
+        backup_now()
+        raise SystemExit(0)
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, shut_down)
 
 
 def limited(bucket, maximum, seconds):
@@ -282,9 +327,9 @@ def delete_event(eid):
         for table in ("photos", "uploads", "tickets", "challenges", "activity"):
             conn.execute(f"DELETE FROM {table} WHERE event=?", (eid,))
         conn.execute("DELETE FROM events WHERE id=?", (eid,))
+    backup_now()
     for pid in ids:
-        (DATA / pid).unlink(missing_ok=True)
-        (DATA / (pid + ".thumb")).unlink(missing_ok=True)
+        remove_photo(pid)
     return jsonify(ok=True)
 
 
@@ -312,7 +357,7 @@ def list_events():
     with db() as conn:
         rows = conn.execute("""SELECT e.id,e.name,COUNT(p.id) AS total FROM events e
                                LEFT JOIN photos p ON p.event=e.id GROUP BY e.id ORDER BY e.rowid DESC""")
-        return jsonify(events=[dict(row) for row in rows])
+        return jsonify(events=[dict(row) for row in rows], permanent=store.enabled)
 
 
 @app.post("/events")
@@ -325,6 +370,7 @@ def create_event():
     eid = secrets.token_urlsafe(18)
     with db() as conn:
         conn.execute("INSERT INTO events VALUES (?,?)", (eid, name))
+    backup_now()
     return jsonify(id=eid)
 
 
@@ -487,12 +533,18 @@ def upload(eid):
         else:
             photo.stream.seek(0)
             photo.save(path)
-        make_thumbnail(path)
+        thumbnail = make_thumbnail(path)
+        try:
+            store.put(pid, path)
+            store.put(pid + ".thumb", thumbnail)
+        except OSError:
+            app.logger.exception("Photo could not be copied to storage")
+            remove_photo(pid)
+            abort(503, "Photo storage is unavailable. The upload will be retried.")
         with db() as conn:
             inserted = conn.execute("INSERT OR IGNORE INTO uploads VALUES (?,?,?)", (eid, fingerprint, pid))
             if not inserted.rowcount:
-                path.unlink()
-                (DATA / (pid + ".thumb")).unlink(missing_ok=True)
+                remove_photo(pid)
                 return jsonify(duplicate=True)
             conn.execute("INSERT INTO photos VALUES (?,?,?)", (pid, eid, name))
             conn.executemany("INSERT INTO faces VALUES (?,?)", [(pid, v.tobytes()) for v, _ in vectors])
@@ -622,12 +674,12 @@ def photo(token, pid):
     rows = result_rows(token, pid)
     if not rows:
         abort(404)
-    path = DATA / pid
     if request.args.get("download") != "1":
-        thumb = DATA / (pid + ".thumb")
+        thumb = stored_file(pid + ".thumb")
         if not thumb.is_file():
-            make_thumbnail(path)
+            thumb = make_thumbnail(stored_file(pid))
         return send_file(thumb, mimetype="image/jpeg")
+    path = stored_file(pid)
     with Image.open(path) as image:
         mimetype = PHOTO_FORMATS[image.format][0]
     record(rows[0]["event"], "download", 1)
@@ -644,7 +696,7 @@ def archive(token):
     try:
         with zipfile.ZipFile(temp, "w", allowZip64=True) as output:
             for row in rows:
-                output.write(DATA / row["id"], row["id"] + "_" + row["name"])
+                output.write(stored_file(row["id"]), row["id"] + "_" + row["name"])
         temp.seek(0)
         record(rows[0]["event"], "zip", len(rows))
         return send_file(temp, download_name="CaptureView-photos.zip", as_attachment=True, mimetype="application/zip")

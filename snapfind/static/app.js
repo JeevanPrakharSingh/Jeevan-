@@ -251,7 +251,9 @@ el("selectAll").addEventListener("click", () => {
 });
 
 async function refreshEvents() {
-  events = (await api("/events")).events;
+  const info = await api("/events");
+  events = info.events;
+  el("temporary").hidden = info.permanent;
   el("statEvents").textContent = events.length;
   el("statPhotos").textContent = events.reduce((sum, item) => sum + item.total, 0);
   const filtered = el("filterEvent").value;
@@ -521,7 +523,7 @@ async function uploadPhoto(destination, file, onRetry) {
     try {
       return await api(eventPath(destination) + "/photos", {method:"POST", body});
     } catch (error) {
-      if (!error.retryable || attempt >= RETRY_WAITS.length) throw error;
+      if ((!error.retryable && error.status !== 503) || attempt >= RETRY_WAITS.length) throw error;
       onRetry(attempt + 1);
       await new Promise((resolve) => setTimeout(resolve, RETRY_WAITS[attempt] * 1000));
     }
